@@ -47,7 +47,7 @@ struct Settings {
     author: String,
     /// Act as this principal, with the token in `tokens/<name>` of the configuration directory
     #[arg(long = "as", value_name = "NAME", global = true)]
-    principal: Option<String>,
+    acting_as: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -368,19 +368,17 @@ async fn main() -> ExitCode {
     let serves_mcp = cli.as_ref().is_ok_and(|cli| matches!(cli.command, Command::Mcp));
     // The agent expects its own format here.
     let is_hook = cli.as_ref().is_ok_and(|cli| matches!(cli.command, Command::Hook(_)));
+    if is_hook {
+        hook::watch();
+    }
     let result = match cli {
         Ok(cli) => run(cli).await,
         Err(error) => Err(error),
     };
-    let answer = match result {
-        Ok(ref said) if is_hook => said.clone(),
-        _ => envelope(&result),
-    };
-    if is_hook {
-        println!("{answer}");
-        // Whatever still hangs must not keep the agent waiting.
-        std::process::exit(0);
+    if let (true, Ok(said)) = (is_hook, &result) {
+        hook::answer(said);
     }
+    let answer = envelope(&result);
     if serves_mcp {
         eprintln!("{answer}");
     } else {
@@ -392,7 +390,7 @@ async fn main() -> ExitCode {
 /// As the principal of `--as` or `LAMS_TOKEN`, otherwise as the owner. The token itself is no argument: other users see
 /// those of a process.
 fn access(settings: &Settings) -> Result<Access> {
-    let token = match (&settings.principal, std::env::var("LAMS_TOKEN")) {
+    let token = match (&settings.acting_as, std::env::var("LAMS_TOKEN")) {
         (Some(principal), _) => Some(config::token(&config::directory()?, principal)?),
         (None, Ok(token)) => Some(token),
         (None, Err(VarError::NotPresent)) => None,
@@ -474,7 +472,7 @@ async fn run(cli: Cli) -> Result<Value> {
         Command::Hook(HookCommand::SessionStart) => Ok(hook::session_start(access(&settings)).await),
         Command::Serve { listen } => {
             // A token here would seem to stand in for those of the clients.
-            if settings.principal.is_some() || std::env::var_os("LAMS_TOKEN").is_some() {
+            if settings.acting_as.is_some() || std::env::var_os("LAMS_TOKEN").is_some() {
                 return Err(Error::invalid("token", "the server needs none, its clients bring theirs"));
             }
             http::serve(listen, access(&settings)?).await?;

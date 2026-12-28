@@ -73,6 +73,8 @@ lams connect claude-code
   project. Narrow it with `lams principal ungrant` and `grant`; `lams principal revoke` shuts it out.
 - In the files of others LAMS adds its entry and leaves the rest as it is. It refuses a file with comments, and one that
   has a `lams` of somebody else.
+- Running it again is safe, and needed after `lams` has moved to another place. Hooks and scripts of the plugins are written
+  anew then.
 - Claude Code and OpenCode bring their own connection into T3 Code. Connect `t3code` only for agents that have none,
   or the others see the tools twice.
 - Without the database an agent is told so within three seconds and works on.

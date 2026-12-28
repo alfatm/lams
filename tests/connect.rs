@@ -105,6 +105,15 @@ fn a_session_begins_without_the_memory() {
     assert!(begun.elapsed() < Duration::from_secs(5));
     assert!(said.contains("database_unavailable") && !said.contains("hunter2"), "{said}");
 
+    // Its settings are on something that does not answer.
+    let config = tempfile::tempdir().unwrap();
+    assert!(Command::new("mkfifo").arg(config.path().join("config.json")).status().unwrap().success());
+    std::fs::set_permissions(config.path().join("config.json"), std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .unwrap();
+    let begun = Instant::now();
+    assert!(hook(config.path(), &[], &json!({})).contains("no answer"));
+    assert!(begun.elapsed() < Duration::from_secs(5));
+
     // The agent never ends its input.
     let begun = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_lams"))
@@ -171,22 +180,36 @@ async fn what_belongs_to_somebody_else_is_refused_and_a_broken_run_is_finished()
     // It leads to where nothing is yet.
     let settings = homes.opencode.join("opencode.json");
     std::os::unix::fs::symlink(home.path().join("nowhere.json"), &settings).unwrap();
-    assert!(run(&homes, &options, Agent::Opencode, false).await.is_err());
-    assert!(settings.is_symlink());
+    assert!(run(&homes, &options, Agent::Opencode, true).await.is_err());
+    assert!(settings.is_symlink() && owner.principals().await.unwrap().is_empty());
     std::fs::remove_file(&settings).unwrap();
 
-    // The run before made the principal. This one finds its token, and settings without an address.
-    std::fs::write(homes.config.join("config.json"), "{}").unwrap();
+    // Settings without an address.
+    std::fs::create_dir_all(&homes.config).unwrap();
+    let config = homes.config.join("config.json");
+    std::fs::write(&config, "{}").unwrap();
+    std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     run(&homes, &options, Agent::Opencode, false).await.unwrap();
     // One that got as far as the token.
     let left = homes.config.join("tokens/late");
-    std::fs::write(&left, "lams_left_behind").unwrap();
+    let token = format!("lams_{}", "5a".repeat(32));
+    std::fs::write(&left, &token).unwrap();
     std::fs::set_permissions(&left, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let access = || Access { options: options.clone(), token: None, author: "cli".into() };
-    let as_late = Options { agent: Agent::Opencode, principal: Some("late".into()), dry_run: false };
-    let address = url(&options);
-    connect(&homes, &as_late, access(), &address, env!("CARGO_BIN_EXE_lams")).await.unwrap();
-    assert!(owner.clone().sign_in("lams_left_behind").await.is_ok());
+    // Through the command line, whose arguments must not get in each other's way.
+    let by_command = |principal: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_lams"))
+            .args(["connect", "opencode", "--principal", principal, "--database-url", &url(&options)])
+            .env("LAMS_CONFIG_DIR", &homes.config)
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("HOME", home.path())
+            .env_remove("LAMS_TOKEN")
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let connected = by_command("late");
+    assert_eq!(connected["ok"], true, "{connected}");
+    assert!(owner.clone().sign_in(&token).await.is_ok());
     let grants = |name: &str, all: &[lams::store::principals::Principal]| {
         all.iter().find(|principal| principal.name == name).unwrap().grants.len()
     };
@@ -195,9 +218,20 @@ async fn what_belongs_to_somebody_else_is_refused_and_a_broken_run_is_finished()
     assert!(std::fs::read_to_string(&settings).unwrap().contains("\"late\""));
 
     std::fs::copy(&left, homes.config.join("tokens/thief")).unwrap();
-    let as_thief = Options { principal: Some("thief".into()), ..as_late };
-    let refused = connect(&homes, &as_thief, access(), &address, env!("CARGO_BIN_EXE_lams")).await.unwrap_err();
-    assert!(refused.to_string().contains("somebody else"));
+    assert!(by_command("thief")["error"]["message"].as_str().unwrap().contains("somebody else"));
+    std::fs::write(homes.config.join("tokens/thief"), "").unwrap();
+    assert!(by_command("thief")["error"]["message"].as_str().unwrap().contains("holds no token"));
+
+    // A run that was stopped leaves directories, which nobody has filled.
+    std::fs::create_dir_all(homes.claude_code.join("skills/lams/.claude-plugin")).unwrap();
+    std::fs::write(homes.claude_code.join("skills/lams/.claude-plugin/.tmpAbC"), "{").unwrap();
+    run(&homes, &options, Agent::ClaudeCode, false).await.unwrap();
+    // What the user adds to the server there stays.
+    let servers = homes.claude_code.join("skills/lams/.mcp.json");
+    let added = std::fs::read_to_string(&servers).unwrap().replace("\"command\"", "\"env\": {}, \"command\"");
+    std::fs::write(&servers, &added).unwrap();
+    run(&homes, &options, Agent::ClaudeCode, false).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&servers).unwrap(), added);
 }
 
 /// Runs the plugin as OpenCode does. Needs Node.

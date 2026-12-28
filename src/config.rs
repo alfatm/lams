@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgConnectOptions;
 use tokio::sync::OnceCell;
 
-use crate::access::Caller;
+use crate::access::{Caller, is_token};
 use crate::model::{self, Model};
 use crate::store::Store;
 use crate::{Error, Result, gate};
@@ -42,6 +42,9 @@ impl Config {
 pub fn token(directory: &Path, principal: &str) -> Result<String> {
     let path = token_path(directory, principal)?;
     let token = private_file(&path)?;
+    if token.as_deref().is_some_and(|token| !is_token(token)) {
+        return Err(invalid(&path, "it holds no token"));
+    }
     token.ok_or_else(|| invalid(&path, "there is no such file; `lams connect` or `lams principal add` makes a token"))
 }
 

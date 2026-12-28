@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 image=${LAMS_PGRUST_IMAGE:-$(sed -n 's/^ *image: *//p' compose.yaml)}
 name=lams-test-$$
 trap 'docker rm -fv "$name" >/dev/null 2>&1' EXIT
-docker run -d --name "$name" -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1::5432 "$image" >/dev/null
+docker run -d --name "$name" -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1::5432 "$image" \
+  postgres -c max_connections=400 >/dev/null
 # The init scripts run on a server without TCP, so an answer over TCP is the real one.
 for _ in $(seq 120); do
   if docker exec "$name" psql -h 127.0.0.1 -U postgres -Atc 'select version()' 2>/dev/null; then up=1; break; fi

@@ -195,6 +195,11 @@ impl Error {
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
+        // Too many clients, or on its way down or up: it is there again soon.
+        let code = error.as_database_error().and_then(|error| error.code());
+        if code.is_some_and(|code| ["53300", "57P01", "57P02", "57P03"].contains(&&*code)) {
+            return Self::DatabaseUnavailable(error.to_string());
+        }
         match error {
             sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Tls(_) => {
                 Self::DatabaseUnavailable(error.to_string())

@@ -79,6 +79,12 @@ pub(crate) fn new_token() -> String {
     format!("lams_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
+/// Whether it can be one of ours: a cut or empty file must not become a weak password.
+pub(crate) fn is_token(text: &str) -> bool {
+    let random = text.trim().strip_prefix("lams_");
+    random.is_some_and(|random| random.len() == 64 && random.chars().all(|digit| digit.is_ascii_hexdigit()))
+}
+
 /// The token is random, so a plain hash cannot be guessed back.
 pub(crate) fn token_hash(token: &str) -> String {
     hex(&Sha256::digest(token.trim().as_bytes()))

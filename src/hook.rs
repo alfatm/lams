@@ -1,7 +1,7 @@
 //! What an agent is told by itself when its session begins, through the hooks of the agent.
 
-use std::fmt::Write;
-use std::io::Read;
+use std::fmt::Write as _;
+use std::io::{Read, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -31,20 +31,42 @@ pub struct Input {
 }
 
 /// Never fails: whatever is wrong with the memory, the agent goes on, and knows that it goes on without.
-///
-/// The process must exit at once afterwards: a lookup of a name or a read that hangs cannot be cancelled.
 pub async fn session_start(access: Result<Access>) -> Value {
     let input = input().await;
-    let late = |_| Err(Error::DatabaseUnavailable(format!("no answer in {} seconds", PATIENCE.as_secs())));
+    let late = |_| Err(late());
     let context = tokio::time::timeout(PATIENCE, context(access, &input)).await.unwrap_or_else(late);
-    let text = match context {
-        Ok(context) => opening(&context, &input),
-        Err(error) => format!(
-            "LAMS, the long-term memory of this project, cannot be read now ({}): {error}. Go on without it, and tell \
-             the user once. Its tools may answer later in the session.",
-            error.code()
-        ),
-    };
+    said(&context.map_or_else(|error| without(&error), |context| opening(&context, &input)))
+}
+
+/// Answers and ends the process when even the timers are stuck, as in a read from a disk that is gone.
+pub fn watch() {
+    std::thread::spawn(|| {
+        std::thread::sleep(INPUT_PATIENCE + PATIENCE + Duration::from_millis(300));
+        answer(&said(&without(&late())));
+    });
+}
+
+/// The process must exit at once: a lookup of a name or a read that hangs cannot be cancelled.
+pub fn answer(said: &Value) -> ! {
+    // Held to the end, so that only one of two answers comes out. Nobody may listen any more, and that is no failure.
+    let mut output = std::io::stdout().lock();
+    _ = writeln!(output, "{said}");
+    std::process::exit(0)
+}
+
+fn late() -> Error {
+    Error::DatabaseUnavailable(format!("no answer in {} seconds", PATIENCE.as_secs()))
+}
+
+fn without(error: &Error) -> String {
+    format!(
+        "LAMS, the long-term memory of this project, cannot be read now ({}): {error}. Go on without it, and tell the \
+         user once. Its tools may answer later in the session.",
+        error.code()
+    )
+}
+
+fn said(text: &str) -> Value {
     json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": text } })
 }
 

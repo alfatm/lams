@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::fs::Permissions;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{CWD, RenameFlags, getxattr, renameat_with};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
@@ -126,24 +127,45 @@ impl Planned {
         let mut file = tempfile::NamedTempFile::new_in(directory).map_err(failed)?;
         file.write_all(self.after.as_bytes()).map_err(failed)?;
         let mode = match std::fs::metadata(&path) {
-            Ok(metadata) => metadata.permissions(),
+            Ok(metadata) => {
+                require_plain(&path).map_err(failed)?;
+                metadata.permissions()
+            }
             Err(_) => Permissions::from_mode(if self.private { 0o600 } else { 0o644 }),
         };
         file.as_file().set_permissions(mode).map_err(failed)?;
         file.as_file().sync_all().map_err(failed)?;
-        let now = read(&self.path)?;
-        if now != self.before {
+        let Some(before) = &self.before else {
+            // Another run may have made it a moment ago, with another token.
+            return file.persist_noclobber(&path).map(drop).map_err(|error| failed(error.error));
+        };
+        // The two change places, so that a save by somebody else in the last moment is found in our hands, not lost.
+        let swap =
+            || renameat_with(CWD, file.path(), CWD, &path, RenameFlags::EXCHANGE).map_err(|error| failed(error.into()));
+        swap()?;
+        let replaced = std::fs::read(file.path()).map_err(failed)?;
+        if replaced != before.as_bytes() {
+            swap()?;
             return Err(Error::invalid("file", format!("{} was changed meanwhile; run it again", self.path.display())));
         }
-        file.persist(&path).map_err(|error| failed(error.error))?;
         Ok(())
     }
+}
+
+/// What a new file in its place would not have. Without it others could read more, or another name keep the old text.
+fn require_plain(path: &Path) -> std::io::Result<()> {
+    let has_list = getxattr(path, "system.posix_acl_access", &mut [0u8; 0]).is_ok_and(|size| size > 0);
+    let names = std::fs::metadata(path)?.nlink();
+    if has_list || names > 1 {
+        return Err(std::io::Error::other("it has an access list or a second hard link; change it by hand"));
+    }
+    Ok(())
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
         Err(error) => Err(Error::invalid("file", format!("{}: {error}", path.display()))),
     }
 }
@@ -255,7 +277,7 @@ fn plan(homes: &Homes, agent: Agent, lams: &[&str]) -> Result<(Vec<Planned>, Vec
             vec![
                 Planned::own(manifest, pretty(&about))?,
                 Planned::own(plugin.join("hooks/hooks.json"), pretty(&hooks))?,
-                Planned::own(plugin.join(".mcp.json"), pretty(&json!({ "mcpServers": { "lams": stdio } })))?,
+                Planned::entry(plugin.join(".mcp.json"), &["mcpServers", "lams"], &stdio)?,
             ]
         }
         Agent::Opencode => {
@@ -301,11 +323,20 @@ fn plan(homes: &Homes, agent: Agent, lams: &[&str]) -> Result<(Vec<Planned>, Vec
 /// A directory of this name that LAMS did not make belongs to somebody else.
 fn require_ours(directory: &Path, marked: &Path) -> Result<()> {
     let text = read(marked)?.unwrap_or_default();
-    if directory.exists() && !text.contains(MARK) {
+    if !text.contains(MARK) && holds_files(directory) {
         let reason = format!("{} is not from LAMS; move it away first", directory.display());
         return Err(Error::invalid("agent", reason));
     }
     Ok(())
+}
+
+/// Apart from what a run that was stopped leaves behind.
+fn holds_files(directory: &Path) -> bool {
+    let entries = std::fs::read_dir(directory).into_iter().flatten().flatten();
+    entries.map(|entry| entry.path()).any(|path| {
+        let is_left = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".tmp"));
+        if path.is_dir() { holds_files(&path) } else { !is_left }
+    })
 }
 
 /// `url` is the address of the database that the caller uses; `lams` is the program to start.
@@ -426,6 +457,26 @@ mod tests {
         for refused in ["", "// a comment\n{}", "[]", "{\"mcpServers\": 1}", "{\"mcpServers\": {\"lams\": {}}}"] {
             assert!(with_entry(refused, &keys, &entry).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_change_by_somebody_else_is_not_lost() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let plan = || Planned::entry(path.clone(), &["lams"], &json!(1)).unwrap();
+        let made_meanwhile = plan();
+        std::fs::write(&path, "{\"theirs\": 1}").unwrap();
+        assert!(made_meanwhile.write().is_err());
+        let saved_meanwhile = plan();
+        std::fs::write(&path, "{\"theirs\": 2}").unwrap();
+        assert!(saved_meanwhile.write().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"theirs\": 2}");
+        std::fs::hard_link(&path, directory.path().join("second")).unwrap();
+        assert!(plan().write().is_err());
+        std::fs::remove_file(directory.path().join("second")).unwrap();
+        plan().write().unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"lams\""));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
