@@ -12,6 +12,12 @@ CREATE TABLE project_alias (
     PRIMARY KEY (kind, key)
 );
 
+-- The remote each repository of this host had when it was last seen, to notice that `origin` has changed.
+CREATE TABLE checkout (
+    path   text PRIMARY KEY,
+    remote text NOT NULL
+);
+
 -- The identity of a memory. Everything that can be edited is in its revisions.
 -- A forgotten memory keeps this row as its tombstone, so that nothing can bring the text back.
 CREATE TABLE memory (

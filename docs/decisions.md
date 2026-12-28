@@ -32,6 +32,16 @@ part of the contract:
 | Descriptions of the save, revise and search tools (to come) | English only: search matches words, so a record in another language is not found and gets duplicated. Quote original strings verbatim. |
 | The `not_english` error | in the answer itself |
 
+## A text with a secret is refused, not cleaned
+
+A secret that got in is hard to get out: it stays in the write-ahead log and in backups, and other hosts have copied it.
+So the gate looks at every text field before the database sees it, and the refusal names the field and the kind of the
+secret, never its value.
+
+- **Rejected:** saving the text with the secret cut out. The agent would believe that the memory says what it wrote.
+- **Cost:** only shapes are known. A password in plain words passes, and a harmless value next to the word `password`
+  can be refused; the message tells the agent how to rephrase.
+
 ## Forgetting wins over a concurrent edit
 
 When one host forgets a memory while another edits it, the memory is forgotten and the edit's text is erased; the edit's
@@ -58,8 +68,9 @@ contract: changing it would split the memories of every project.
 - A remote that may mean another repository on another host does not count at all: a local path, a path in the home of an
   unnamed SSH user, a host without a dot (`localhost`, an SSH alias, a machine of the local network). A private IP
   address does count. **Cost:** such a repository is bound by hand.
-- A binding by hand never turns into a binding by remote on its own. The same directory may hold another repository by
-  now, and its memories would mix with the old ones. **Cost:** one command when a local repository is first published.
+- A changed `origin` is compared with the one the directory had before, and LAMS asks instead of following it. After a
+  rename the memories would drop out of sight, and with another repository in the same place they would mix.
+  **Cost:** one command after a rename or when a local repository is first published.
 - Binding a repository to another project is refused when it was the only way to the memories of its project, because they
   would vanish from sight. The one exception is a path whose repository has a remote by now: LAMS asked, and the user has chosen.
 

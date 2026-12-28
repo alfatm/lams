@@ -3,7 +3,7 @@
 Local-first Agent Memory Server: what coding agents learn about a project, kept on your own machine.
 
 Work in progress. Today it is a command line that saves, reads, revises and forgets memories. There is no search, no MCP
-server, no access control, no secret detection and no synchronization yet. **Do not store secrets in it.**
+server, no access control and no synchronization yet. **Do not store secrets in it**: the filter knows common shapes only.
 
 ## Install
 
@@ -36,6 +36,7 @@ exit code is 1 on an error. Only `--help` and `--version` print plain text.
 | Rule | Value |
 |---|---|
 | Language | English; other languages only inside double quotes or backticks |
+| Secrets | refused: known token formats, private keys, passwords in URLs, `password = …`; placeholders like `<token>` pass |
 | Title | one line, up to 200 characters |
 | Content | up to 32 KiB |
 | Other fields | up to 512 bytes |
@@ -62,8 +63,8 @@ lams project bind --project <id>
 lams project bind --remote      # back to the project of its own remote
 ```
 
-When a repository bound by hand gets a remote, LAMS answers `project_ambiguous` until you bind it again: the same
-directory may hold another repository by now. Memories stay in the project they were saved in, also when a repository is bound
+When the `origin` of a directory changes and its project has memories, LAMS answers `project_ambiguous` until you bind it
+again: the repository may have been renamed, or another one may have taken its place. Memories stay in the project they were saved in, also when a repository is bound
 elsewhere later.
 
 ## Development

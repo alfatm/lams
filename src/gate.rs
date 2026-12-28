@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::memory::{Draft, Scope};
-use crate::{Error, Result};
+use crate::{Error, Result, secret};
 
 pub const TITLE_MAX_CHARS: usize = 200;
 pub const CONTENT_MAX_BYTES: usize = 32 * 1024;
@@ -67,7 +67,11 @@ fn required(field: &'static str, value: &str) -> Result<()> {
     if value.contains('\0') {
         return Err(Error::invalid(field, "it holds a NUL character"));
     }
-    Ok(())
+    // Every text passes here, so none reaches the database unchecked.
+    match secret::find(value) {
+        Some(kind) => Err(Error::SecretFound { field, kind }),
+        None => Ok(()),
+    }
 }
 
 fn short(field: &'static str, value: &str) -> Result<()> {
@@ -125,6 +129,7 @@ mod tests {
         match error {
             Error::NotEnglish { field } => Some(("not_english", field)),
             Error::Invalid { field, .. } => Some(("invalid", field)),
+            Error::SecretFound { field, .. } => Some(("secret_found", field)),
             other => panic!("unexpected {other}"),
         }
     }
@@ -149,6 +154,32 @@ mod tests {
     fn quoting_the_whole_text_does_not_pass_it() {
         let whole = draft("Race", "\"Обновление токена не идемпотентно\"");
         assert_eq!(refused_field(&whole), Some(("not_english", "content")));
+    }
+
+    #[test]
+    fn a_secret_is_refused_in_every_field() {
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        type Put = fn(&mut Draft, String);
+        let fields: [(&str, Put); 9] = [
+            ("title", |draft, text| draft.title = text),
+            ("content", |draft, text| draft.content = text),
+            ("author", |draft, text| draft.author = text),
+            ("topic_key", |draft, text| draft.topic_key = Some(text)),
+            ("source.branch", |draft, text| draft.source.branch = Some(text)),
+            ("source.commit", |draft, text| draft.source.commit = Some(text)),
+            ("source.file", |draft, text| draft.source.file = Some(text)),
+            ("source.symbol", |draft, text| draft.source.symbol = Some(text)),
+            ("source.session", |draft, text| draft.source.session = Some(text)),
+        ];
+        for (field, put) in fields {
+            let mut draft = draft("t", "x");
+            put(&mut draft, secret.clone());
+            let error = check(&draft).unwrap_err();
+            assert!(!error.to_json().to_string().contains("a1B2"), "{error}");
+            assert_eq!(refused_field(&draft), Some(("secret_found", field)));
+        }
+        assert_eq!(check_scope(&Scope::Session(secret.clone())).unwrap_err().code(), "secret_found");
+        assert_eq!(check_name(&secret).unwrap_err().code(), "secret_found");
     }
 
     #[test]

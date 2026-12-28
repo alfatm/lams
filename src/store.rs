@@ -117,6 +117,7 @@ impl Store {
                 .bind(&place.path)
                 .execute(&mut *tx)
                 .await?;
+            remember_checkout(&mut tx, &place.path, key).await?;
         }
         if bound != target.id {
             // One at a time: two rebindings must not each count on the other's binding.
@@ -298,9 +299,12 @@ async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
         Some(remote) => by_alias(tx, "remote", remote).await?,
         None => None,
     };
-    let by_path = by_alias(tx, "path", &place.path).await?;
+    let by_path = match by_alias(tx, "path", &place.path).await? {
+        Some(project) => Some(project),
+        None => by_former_remote(tx, place).await?,
+    };
     match (&place.remote, by_remote, by_path) {
-        // Either the repository got a remote or another one took its place: only the user knows.
+        // The same repository under a new address, or another one in its place: only the user knows.
         (Some(remote), by_remote, Some(bound)) if by_remote.as_ref() != Some(&bound) => {
             let other = by_remote.map(|project| project.id);
             let other_holds = match other {
@@ -310,8 +314,13 @@ async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
             let (path, remote) = (place.path.clone(), remote.clone());
             Err(Error::ProjectAmbiguous { path, bound: bound.id, remote, other, other_holds })
         }
-        (_, Some(project), _) | (_, None, Some(project)) => Ok(project),
+        (Some(remote), Some(project), _) => {
+            remember_checkout(tx, &place.path, remote).await?;
+            Ok(project)
+        }
+        (_, _, Some(project)) | (None, Some(project), _) => Ok(project),
         (Some(remote), None, None) => {
+            remember_checkout(tx, &place.path, remote).await?;
             let project = project::of_remote(remote);
             insert_project(tx, &project).await?;
             insert_alias(tx, "remote", remote, project.id).await?;
@@ -325,14 +334,45 @@ async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
     }
 }
 
-/// Whether the project's memories would be out of sight without this binding.
-async fn is_only_way(tx: &mut PgTransaction<'_>, kind: &str, key: &str, project: Uuid) -> Result<bool> {
-    let used = sqlx::query_scalar::<_, bool>(
+/// The project of the remote this path had before, if `origin` has changed and there are memories to miss.
+async fn by_former_remote(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Option<Project>> {
+    let Some(remote) = &place.remote else { return Ok(None) };
+    let former = sqlx::query_scalar::<_, String>("SELECT remote FROM checkout WHERE path = $1 AND remote <> $2")
+        .bind(&place.path)
+        .bind(remote)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(former) = former else { return Ok(None) };
+    let Some(project) = by_alias(tx, "remote", &former).await? else { return Ok(None) };
+    let holds = holds_memories(tx, project.id).await?;
+    Ok(holds.then_some(project))
+}
+
+async fn remember_checkout(tx: &mut PgTransaction<'_>, path: &str, remote: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO checkout (path, remote) VALUES ($1, $2) \
+         ON CONFLICT (path) DO UPDATE SET remote = excluded.remote WHERE checkout.remote <> excluded.remote",
+    )
+    .bind(path)
+    .bind(remote)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn holds_memories(tx: &mut PgTransaction<'_>, project: Uuid) -> Result<bool> {
+    let holds = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM memory WHERE project_id = $1 AND forgotten_at IS NULL)",
     )
     .bind(project)
     .fetch_one(&mut **tx)
     .await?;
+    Ok(holds)
+}
+
+/// Whether the project's memories would be out of sight without this binding.
+async fn is_only_way(tx: &mut PgTransaction<'_>, kind: &str, key: &str, project: Uuid) -> Result<bool> {
+    let used = holds_memories(tx, project).await?;
     let others = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM project_alias WHERE project_id = $1 AND NOT (kind = $2 AND key = $3))",
     )

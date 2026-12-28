@@ -49,7 +49,7 @@ fn draft(title: &str) -> Draft {
 }
 
 fn remote(key: &str) -> Place {
-    Place { remote: Some(key.into()), path: "/x".into(), branch: None, commit: None }
+    Place { remote: Some(key.into()), path: format!("/{key}"), branch: None, commit: None }
 }
 
 fn nowhere() -> Place {
@@ -305,7 +305,7 @@ async fn a_repository_without_a_remote_is_bound_by_hand_and_keeps_its_project() 
 async fn a_path_bound_by_hand_does_not_slip_into_the_project_of_a_known_remote() {
     let (_, store) = database().await;
     let known = store.resolve(&remote("host/acme/api")).await.unwrap();
-    let by_hand = Place { remote: None, ..remote("") };
+    let by_hand = Place { remote: None, ..remote("host/acme/api") };
     let local = store.bind(&by_hand, Binding::New("Local".into())).await.unwrap();
     store.save(&by_hand, &Scope::Project, &draft("Hidden?")).await.unwrap();
     let ambiguous = || async { store.resolve(&remote("host/acme/api")).await.unwrap_err() };
@@ -323,6 +323,43 @@ async fn a_path_bound_by_hand_does_not_slip_into_the_project_of_a_known_remote()
     assert_eq!(taken.code(), "project_bound");
     store.bind(&remote("host/acme/api"), Binding::Existing(known.id)).await.unwrap();
     assert_eq!(store.resolve(&remote("host/acme/api")).await.unwrap(), known);
+}
+
+#[tokio::test]
+async fn a_changed_origin_is_noticed_and_asked_about() {
+    let (_, store) = database().await;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("api");
+    repository(&dir, Some("git@github.com:acme/old.git"));
+    let old = Place::of(&dir).await.unwrap();
+    let project = store.resolve(&old).await.unwrap();
+
+    // Nothing is saved yet, so nothing can be missed.
+    git(&dir, &["remote", "set-url", "origin", "git@github.com:acme/api.git"]);
+    let place = Place::of(&dir).await.unwrap();
+    let second = store.resolve(&place).await.unwrap();
+    assert_ne!(second, project);
+    store.save(&place, &Scope::Project, &draft("Kept")).await.unwrap();
+
+    git(&dir, &["remote", "set-url", "origin", "git@github.com:acme/renamed.git"]);
+    let place = Place::of(&dir).await.unwrap();
+    for _ in 0..2 {
+        let refused = store.save(&place, &Scope::Project, &draft("Where")).await.unwrap_err();
+        assert!(matches!(&refused, Error::ProjectAmbiguous { bound, other: None, .. } if *bound == second.id));
+    }
+    // It was renamed: both addresses lead to the memories, and going back asks nothing.
+    store.bind(&place, Binding::Existing(second.id)).await.unwrap();
+    assert_eq!(store.resolve(&place).await.unwrap(), second);
+    git(&dir, &["remote", "set-url", "origin", "https://github.com/acme/api"]);
+    assert_eq!(store.resolve(&Place::of(&dir).await.unwrap()).await.unwrap(), second);
+
+    // Another repository in the same directory: it gets its own project.
+    git(&dir, &["remote", "set-url", "origin", "git@github.com:acme/other.git"]);
+    let place = Place::of(&dir).await.unwrap();
+    assert_eq!(store.resolve(&place).await.unwrap_err().code(), "project_ambiguous");
+    let other = store.bind(&place, Binding::Remote).await.unwrap();
+    assert_ne!(other, second);
+    assert_eq!(store.resolve(&place).await.unwrap(), other);
 }
 
 /// A save that found its project just before the binding moved would leave its memory out of sight.

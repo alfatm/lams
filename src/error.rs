@@ -24,6 +24,11 @@ pub enum Error {
          strings as they are, in double quotes or backticks. Nothing was saved"
     )]
     NotEnglish { field: &'static str },
+    #[error(
+        "the {field} seems to hold a secret ({kind}). Memory is kept for years, copied into backups and shown to other \
+         agents. Say where the secret is kept instead, or put a placeholder like <token> in its place. Nothing was saved"
+    )]
+    SecretFound { field: &'static str, kind: &'static str },
     #[error("invalid {field}: {reason}")]
     Invalid { field: &'static str, reason: String },
     #[error("cannot read the repository at {path}: {reason}")]
@@ -36,7 +41,7 @@ pub enum Error {
     #[error("{}", ambiguous(path, *bound, remote, *other, *other_holds))]
     ProjectAmbiguous {
         path: String,
-        /// The project the path was bound to by hand.
+        /// The project the path led to so far.
         bound: Uuid,
         remote: String,
         /// The project the remote already leads to.
@@ -78,7 +83,8 @@ fn bind_command(path: &str) -> String {
 fn ambiguous(path: &str, bound: Uuid, remote: &str, other: Option<Uuid>, other_holds: bool) -> String {
     let bind = bind_command(path);
     let instead = other.map_or("--remote".to_owned(), |other| format!("--project {other}"));
-    let asked = format!("{path} was bound by hand to the project {bound}, but its remote {remote} leads elsewhere");
+    let asked =
+        format!("{path} led to the project {bound} so far, but its remote is now {remote}, which leads elsewhere");
     if other_holds {
         return format!(
             "{asked}, to a project with memories of its own. To use that one from now on, run `{bind} {instead}`; the \
@@ -104,6 +110,7 @@ impl Error {
             Self::Forgotten(_) => "forgotten",
             Self::RevisionConflict { .. } => "revision_conflict",
             Self::NotEnglish { .. } => "not_english",
+            Self::SecretFound { .. } => "secret_found",
             Self::Invalid { .. } => "invalid",
             Self::RepositoryUnreadable { .. } => "repository_unreadable",
             Self::ProjectUnresolved { .. } => "project_unresolved",
