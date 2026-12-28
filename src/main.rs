@@ -1,0 +1,260 @@
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
+use lams::project::Place;
+use lams::store::{Binding, Store};
+use lams::{Error, Result};
+use serde_json::{Value, json};
+use sqlx::postgres::PgConnectOptions;
+use uuid::Uuid;
+
+/// Local-first memory for coding agents. Every answer is one JSON object.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// Where pgrust listens: postgres://user:password@host:port/database
+    #[arg(long, env = "LAMS_DATABASE_URL", hide_env_values = true, global = true)]
+    database_url: Option<String>,
+    /// The directory whose project is meant
+    #[arg(short = 'C', long, default_value = ".", global = true)]
+    directory: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create the schema in a new, empty database
+    Init,
+    /// Bring the schema of an existing database to this version
+    Migrate,
+    /// Show or choose the project of the directory
+    #[command(subcommand)]
+    Project(ProjectCommand),
+    /// Save new knowledge, in English
+    Save(SaveArgs),
+    /// Show a memory with its current revision
+    Get { id: Uuid },
+    /// Write a new revision of a memory
+    Revise(ReviseArgs),
+    /// Erase the text of a memory for good
+    Forget {
+        id: Uuid,
+        /// The revision you have read
+        #[arg(long)]
+        expected_revision: Uuid,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    /// Show the project of the directory
+    Show,
+    /// Bind the directory's repository to a project
+    Bind(BindArgs),
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct BindArgs {
+    /// An existing project
+    #[arg(long)]
+    project: Option<Uuid>,
+    /// Create a project with this name
+    #[arg(long)]
+    new: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ScopeName {
+    Global,
+    Project,
+    Branch,
+    Session,
+}
+
+#[derive(Args)]
+struct SourceArgs {
+    /// The file the knowledge is about, from the project's root
+    #[arg(long)]
+    file: Option<String>,
+    #[arg(long)]
+    symbol: Option<String>,
+    /// The agent session it comes from
+    #[arg(long)]
+    session: Option<String>,
+    /// Who writes it
+    #[arg(long, env = "LAMS_AUTHOR", default_value = "cli")]
+    author: String,
+}
+
+#[derive(Args)]
+struct SaveArgs {
+    #[arg(long = "type", value_enum)]
+    kind: Kind,
+    #[arg(long)]
+    title: String,
+    /// The text; `-` reads it from the standard input
+    #[arg(long)]
+    content: String,
+    #[arg(long, value_enum, default_value = "project")]
+    scope: ScopeName,
+    #[arg(long)]
+    topic_key: Option<String>,
+    #[arg(long)]
+    pinned: bool,
+    /// When to check that it still holds, as 2027-01-31T00:00:00Z
+    #[arg(long)]
+    review_at: Option<DateTime<Utc>>,
+    /// When it stops being true
+    #[arg(long)]
+    expires_at: Option<DateTime<Utc>>,
+    #[command(flatten)]
+    source: SourceArgs,
+}
+
+#[derive(Args)]
+struct ReviseArgs {
+    id: Uuid,
+    /// The revision you have read
+    #[arg(long)]
+    expected_revision: Uuid,
+    #[arg(long = "type", value_enum)]
+    kind: Option<Kind>,
+    #[arg(long)]
+    title: Option<String>,
+    /// The text; `-` reads it from the standard input
+    #[arg(long)]
+    content: Option<String>,
+    #[arg(long)]
+    topic_key: Option<String>,
+    #[arg(long)]
+    pinned: Option<bool>,
+    #[arg(long)]
+    review_at: Option<DateTime<Utc>>,
+    #[arg(long)]
+    expires_at: Option<DateTime<Utc>>,
+    /// Remove a value
+    #[arg(long, value_enum)]
+    clear: Vec<Clearable>,
+    #[command(flatten)]
+    source: SourceArgs,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let (answer, code) = match run(Cli::parse()).await {
+        Ok(data) => (json!({ "ok": true, "data": data }), ExitCode::SUCCESS),
+        Err(error) => (error.to_json(), ExitCode::FAILURE),
+    };
+    println!("{answer}");
+    code
+}
+
+async fn run(cli: Cli) -> Result<Value> {
+    let options = connect_options(cli.database_url.as_deref())?;
+    let directory = cli.directory.as_path();
+    match cli.command {
+        Command::Init => {
+            Store::init(&options).await?;
+            Ok(json!({ "initialized": true }))
+        }
+        Command::Migrate => {
+            Store::migrate(&options).await?;
+            Ok(json!({ "migrated": true }))
+        }
+        Command::Project(command) => {
+            let store = Store::open(options).await?;
+            let place = Place::of(directory).await?;
+            let project = match command {
+                ProjectCommand::Show => store.resolve(&place).await?,
+                ProjectCommand::Bind(BindArgs { project: Some(id), .. }) => {
+                    store.bind(&place, Binding::Existing(id)).await?
+                }
+                ProjectCommand::Bind(BindArgs { new, .. }) => {
+                    store.bind(&place, Binding::New(new.unwrap_or_default())).await?
+                }
+            };
+            Ok(json!({ "project": project, "remote": place.remote, "path": place.path }))
+        }
+        Command::Save(args) => save(&Store::open(options).await?, directory, args).await,
+        Command::Get { id } => Ok(json!(Store::open(options).await?.get(id).await?)),
+        Command::Revise(args) => {
+            let store = Store::open(options).await?;
+            let place = Place::of(directory).await?;
+            let changes = Changes {
+                kind: args.kind,
+                title: args.title,
+                content: args.content.map(text).transpose()?,
+                topic_key: args.topic_key,
+                pinned: args.pinned,
+                review_at: args.review_at,
+                expires_at: args.expires_at,
+                clear: args.clear,
+            };
+            let (source, author) = source(args.source, place);
+            Ok(json!(store.revise(args.id, args.expected_revision, changes, source, author).await?))
+        }
+        Command::Forget { id, expected_revision } => {
+            Store::open(options).await?.forget(id, expected_revision).await?;
+            Ok(json!({ "id": id, "forgotten": true }))
+        }
+    }
+}
+
+async fn save(store: &Store, directory: &Path, args: SaveArgs) -> Result<Value> {
+    let place = Place::of(directory).await?;
+    let scope = match args.scope {
+        ScopeName::Global => Scope::Global,
+        ScopeName::Project => Scope::Project(store.resolve(&place).await?.id),
+        ScopeName::Branch => {
+            let branch = place.branch.clone().ok_or_else(|| Error::invalid("scope", "no branch is checked out"))?;
+            Scope::Branch(store.resolve(&place).await?.id, branch)
+        }
+        ScopeName::Session => {
+            let session = args.source.session.clone();
+            let session = session.ok_or_else(|| Error::invalid("session", "the session scope needs --session"))?;
+            Scope::Session(store.resolve(&place).await?.id, session)
+        }
+    };
+    let (source, author) = source(args.source, place);
+    let draft = Draft {
+        kind: args.kind.as_str().to_owned(),
+        title: args.title,
+        content: text(args.content)?,
+        topic_key: args.topic_key,
+        pinned: args.pinned,
+        review_at: args.review_at,
+        expires_at: args.expires_at,
+        source,
+        author,
+    };
+    Ok(json!(store.save(&scope, &draft).await?))
+}
+
+fn source(args: SourceArgs, place: Place) -> (Source, String) {
+    let SourceArgs { file, symbol, session, author } = args;
+    (Source { branch: place.branch, commit: place.commit, file, symbol, session }, author)
+}
+
+fn text(argument: String) -> Result<String> {
+    if argument != "-" {
+        return Ok(argument);
+    }
+    let mut text = String::new();
+    std::io::stdin()
+        .read_to_string(&mut text)
+        .map_err(|error| Error::invalid("content", format!("the standard input: {error}")))?;
+    Ok(text)
+}
+
+fn connect_options(url: Option<&str>) -> Result<PgConnectOptions> {
+    let url = url.ok_or_else(|| Error::invalid("database_url", "set LAMS_DATABASE_URL or pass --database-url"))?;
+    // The reason stays out: it may quote the password.
+    PgConnectOptions::from_str(url).map_err(|_| Error::invalid("database_url", "it is not a postgres:// URL"))
+}

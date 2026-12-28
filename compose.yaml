@@ -1,0 +1,23 @@
+# The database of LAMS. Copy .env.example to .env and set the password first.
+name: lams
+services:
+  pgrust:
+    # 0.3, by digest. Before changing it run scripts/test.sh and probes/pgrust/run.sh with the new image.
+    image: malisper/pgrust:v0.3@sha256:38bdddef1b14dd2aeb989630f9e1a22793bc4704b5321b3c0cdf8c9ec80655f6
+    environment:
+      POSTGRES_USER: lams
+      POSTGRES_DB: lams
+      POSTGRES_PASSWORD: ${LAMS_DB_PASSWORD:?set it in .env}
+    ports:
+      - "127.0.0.1:${LAMS_DB_PORT:-5442}:5432"
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "lams", "-d", "lams"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    stop_grace_period: 1m
+volumes:
+  data:

@@ -1,0 +1,62 @@
+# Decisions
+
+What was decided and why. The evidence behind the first ones is in the [M0 report](m0-report.md) (in Russian).
+
+## pgrust is the only database
+
+LAMS refuses to talk to any other server, PostgreSQL included. One database means one schema and one behaviour to test.
+
+- **Version:** 0.3, pinned by digest. It passed every check; 0.4-beta refuses some plans and has no working HNSW.
+- **Cost:** pgrust is young. A plan it cannot run is an error, and plans change as the data grows. So statements stay
+  short, and each one is tested under every planner setting.
+- **Upgrade:** the tests also run against the candidate image (`LAMS_PGRUST_IMAGE`).
+
+## Memory is in English
+
+Search matches words. The same fact in two languages becomes two records that never meet, so duplicates and
+contradictions go unnoticed. Agents write and search, and they translate well.
+
+- The write gate refuses a text where more than 30 % of the letters are outside the Latin script. Quotations do not
+  count: an error message or a UI string is worth keeping as it is.
+- **Cost:** the check tells scripts apart, not languages, so French passes. A short text with an unquoted foreign name
+  can be refused.
+- **Rejected:** a dictionary that maps terms between languages. Somebody would have to maintain it, and the agent
+  translates with the context at hand.
+
+Agents are told the reason, not only the rule, so that they can decide the cases the rule does not name. These texts are
+part of the contract:
+
+| Where | Text |
+|---|---|
+| MCP server instructions and the skill (to come) | Memory is kept in English. Search matches words, so the same fact saved in two languages becomes two records that never meet: duplicates and contradictions between them go unnoticed, and an English query may miss the other one. Other agents and hosts read this memory too. Write and search in English whatever language you speak with the user. Keep identifiers, paths, error messages and quoted UI text exactly as they are: they are searched literally. |
+| Descriptions of the save, revise and search tools (to come) | English only: search matches words, so a record in another language is not found and gets duplicated. Quote original strings verbatim. |
+| The `not_english` error | in the answer itself |
+
+## Forgetting wins over a concurrent edit
+
+When one host forgets a memory while another edits it, the memory is forgotten and the edit's text is erased; the edit's
+id is reported.
+
+- **Why:** people forget a memory to get rid of a secret. A kept edit would keep the secret.
+- **Cost:** a useful edit can be lost.
+- The row of a forgotten memory stays forever as a tombstone. It is small, and no safe moment to remove it is known: a
+  host that was away for a year may still bring the old text.
+
+## A revision never overwrites another
+
+A change names the revision its author has read, and becomes its child. Two revisions written apart both stay current
+until somebody chooses. Clocks of different hosts disagree, so time never decides.
+
+## The id of a project is computed from its remote
+
+Two hosts that never met give a repository the same project, with nothing to agree on. The formula is therefore a
+contract: changing it would split the memories of every project.
+
+- A remote that is a local path does not count: on another host it is another repository.
+- Binding a repository to another project is refused once its project holds memories, because they would vanish from
+  sight.
+
+## An empty database is never filled on its own
+
+Only `lams init` creates the schema. A lost volume looks exactly like a first install, and a server that quietly started
+afresh would hide the loss.

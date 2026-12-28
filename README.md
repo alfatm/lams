@@ -1,8 +1,65 @@
 # LAMS
 
-Local-first Agent Memory Server.
+Local-first Agent Memory Server: what coding agents learn about a project, kept on your own machine.
 
-Work in progress: the published `0.0.0` only reserves the crate name.
+Work in progress. Today it is a command line that saves, reads, revises and forgets memories. There is no search, no MCP
+server, no access control, no secret detection and no synchronization yet. **Do not store secrets in it.**
+
+## Install
+
+Needs Docker with Compose, Git and a Rust toolchain. Memories live in [pgrust](https://github.com/malisper/pgrust), a
+separate AGPL-3.0 program that its authors do not call production-ready yet: keep backups.
+
+```sh
+cp .env.example .env            # set LAMS_DB_PASSWORD
+docker compose up -d --wait
+cargo install --path . --locked
+export LAMS_DATABASE_URL="postgres://lams:<password>@127.0.0.1:5442/lams"
+lams init                       # once, on a new database
+```
+
+If `lams` ever answers `not_initialized` on a machine that had memories, do not run `init`: the database is running on
+another data volume.
+
+## Use
+
+```sh
+lams save --type decision --title "Tokens live in the keyring" --content "Files leaked twice through backups"
+lams get <id>
+lams revise <id> --expected-revision <revision> --content -    # reads the text from the standard input
+lams forget <id> --expected-revision <revision>
+```
+
+Every answer is one JSON object, `{"ok": true, "data": …}` or `{"ok": false, "error": {"code", "message", …}}`, and the
+exit code is 1 on an error.
+
+| Rule | Value |
+|---|---|
+| Language | English; other languages only inside quotes or backticks |
+| Title | one line, up to 200 characters |
+| Content | up to 32 KiB |
+| Other fields | up to 512 bytes |
+| Changing a memory | names the revision you have read; if it is no longer current, nothing is saved |
+| Forgetting | erases the text of every revision for good; the id stays, so the text cannot come back |
+
+`forget` removes the text from the database's answers at once. Its bytes can stay in the data files until pgrust reuses
+the space, and in the write-ahead log and in backups made earlier.
+
+### Projects
+
+A project is the `origin` remote of the repository, however it is spelled, so clones and worktrees share it on every
+host. A repository without such a remote, or a fork that belongs to its upstream, is bound by hand:
+
+```sh
+lams project show
+lams project bind --new "My project"
+lams project bind --project <id>
+```
+
+## Development
+
+`just check` before every commit, `just test` for the tests against a throwaway pgrust.
+[docs/decisions.md](docs/decisions.md) has the reasons behind the design.
 
 ## License
 

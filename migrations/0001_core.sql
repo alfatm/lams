@@ -1,0 +1,58 @@
+CREATE TABLE project (
+    id         uuid PRIMARY KEY,
+    name       text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- What leads to a project: a normalized Git remote (the same on every host) or a local path.
+CREATE TABLE project_alias (
+    kind       text NOT NULL CHECK (kind IN ('remote', 'path')),
+    key        text NOT NULL,
+    project_id uuid NOT NULL REFERENCES project (id),
+    PRIMARY KEY (kind, key)
+);
+
+-- The identity of a memory. Everything that can be edited is in its revisions.
+-- A forgotten memory keeps this row as its tombstone, so that nothing can bring the text back.
+CREATE TABLE memory (
+    id           uuid PRIMARY KEY,
+    project_id   uuid REFERENCES project (id),
+    scope        text NOT NULL CHECK (scope IN ('global', 'project', 'branch', 'session')),
+    scope_key    text,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    forgotten_at timestamptz,
+    CHECK ((scope = 'global') = (project_id IS NULL)),
+    CHECK ((scope IN ('branch', 'session')) = (scope_key IS NOT NULL))
+);
+CREATE INDEX memory_project ON memory (project_id, scope);
+
+CREATE TABLE revision (
+    id         uuid PRIMARY KEY,
+    memory_id  uuid NOT NULL REFERENCES memory (id),
+    type       text NOT NULL,
+    title      text NOT NULL,
+    content    text NOT NULL,
+    topic_key  text,
+    pinned     boolean NOT NULL,
+    review_at  timestamptz,
+    expires_at timestamptz,
+    source     jsonb NOT NULL,
+    author     text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (memory_id, id)
+);
+
+-- No reference on parent_id: a synchronized revision may arrive before its parent.
+CREATE TABLE revision_parent (
+    revision_id uuid NOT NULL REFERENCES revision (id) ON DELETE CASCADE,
+    parent_id   uuid NOT NULL,
+    PRIMARY KEY (revision_id, parent_id)
+);
+
+-- The revisions nobody has built on. More than one is an unresolved conflict.
+CREATE TABLE memory_head (
+    memory_id   uuid NOT NULL,
+    revision_id uuid NOT NULL,
+    PRIMARY KEY (memory_id, revision_id),
+    FOREIGN KEY (memory_id, revision_id) REFERENCES revision (memory_id, id) ON DELETE CASCADE
+);
