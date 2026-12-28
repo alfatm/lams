@@ -38,7 +38,7 @@ impl Store {
 
     /// Returns the token. Nobody can read it later.
     pub async fn add_principal(&self, name: &str) -> Result<String> {
-        self.require_owner()?;
+        self.require_owner("principal_add").await?;
         gate::check_name(name)?;
         let token = new_token();
         let mut tx = self.pool.begin().await?;
@@ -60,7 +60,7 @@ impl Store {
 
     /// Replaces what was granted for this area; `None` takes it away.
     pub async fn grant(&self, name: &str, area: Area, level: Option<Level>) -> Result<()> {
-        self.require_owner()?;
+        self.require_owner("grant").await?;
         let mut tx = self.pool.begin().await?;
         let principal = lock_principal(&mut tx, name).await?;
         if let Area::Project(id) = area {
@@ -88,7 +88,7 @@ impl Store {
 
     /// The token stops working at once and for good.
     pub async fn revoke(&self, name: &str) -> Result<()> {
-        self.require_owner()?;
+        self.require_owner("principal_revoke").await?;
         let mut tx = self.pool.begin().await?;
         let principal = lock_principal(&mut tx, name).await?;
         sqlx::query("UPDATE principal SET revoked_at = now() WHERE id = $1").bind(principal).execute(&mut *tx).await?;
@@ -98,7 +98,7 @@ impl Store {
     }
 
     pub async fn principals(&self) -> Result<Vec<Principal>> {
-        self.require_owner()?;
+        self.require_owner("principal_list").await?;
         let principals = sqlx::query_as::<_, (Uuid, String, bool)>(
             "SELECT id, name, revoked_at IS NOT NULL FROM principal ORDER BY name",
         )
@@ -116,11 +116,10 @@ impl Store {
         Ok(principals.into_iter().map(|(id, name, revoked)| Principal { name, revoked, grants: of(id) }).collect())
     }
 
-    pub(super) fn require_owner(&self) -> Result<()> {
-        match &self.caller {
-            Caller::Owner { .. } => Ok(()),
-            Caller::Principal { name, .. } => Err(Error::Forbidden { name: name.clone(), needs: "the owner".into() }),
-        }
+    pub(super) async fn require_owner(&self, action: &'static str) -> Result<()> {
+        let Caller::Principal { name, .. } = &self.caller else { return Ok(()) };
+        let error = Error::Forbidden { name: name.clone(), needs: "the owner".into() };
+        Err(self.refused(Event::new(action), error).await)
     }
 
     pub(super) async fn require(&self, tx: &mut PgTransaction<'_>, area: Area, level: Level) -> Result<()> {
@@ -132,9 +131,12 @@ impl Store {
         Err(Error::Forbidden { name: self.caller.name().into(), needs })
     }
 
-    /// Asks the database each time, so that a revocation counts at once.
+    /// Asks the database each time, so that a revocation counts at once. The rights stay as they are until the
+    /// transaction ends: whoever takes one away waits, and nothing is written with it afterwards.
     pub(super) async fn is_allowed(&self, tx: &mut PgTransaction<'_>, area: Area, level: Level) -> Result<bool> {
         let Caller::Principal { id, .. } = &self.caller else { return Ok(true) };
+        // On its own: joined into the next statement, it would wait and then still see the grant of before.
+        sqlx::query("SELECT 1 FROM principal WHERE id = $1 FOR SHARE").bind(id).execute(&mut **tx).await?;
         let levels = sqlx::query_scalar::<_, String>(
             "SELECT g.level FROM access_grant g JOIN principal p ON p.id = g.principal_id \
              WHERE p.id = $1 AND p.revoked_at IS NULL AND g.area = ANY($2)",

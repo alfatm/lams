@@ -9,8 +9,8 @@ use serde::Serialize;
 use sqlx::PgTransaction;
 use uuid::Uuid;
 
+use super::Store;
 use super::audit::Event;
-use super::{Store, resolve};
 use crate::access::{Area, Level};
 use crate::memory::{Kind, Scope};
 use crate::project::Place;
@@ -95,7 +95,8 @@ pub struct Reindexed {
 }
 
 struct Viewer<'a> {
-    project: Uuid,
+    /// None when the caller may read only the global memories.
+    project: Option<Uuid>,
     branch: Option<&'a str>,
     session: Option<&'a str>,
     kinds: Option<Vec<&'static str>>,
@@ -135,14 +136,18 @@ impl Store {
             Err(reason) => Err(reason.clone()),
         };
         let mut tx = self.pool.begin().await?;
-        let project = resolve(&mut tx, place).await?.id;
-        self.require(&mut tx, Area::Project(project), Level::Read).await?;
+        let project = self.project_of(&mut tx, place).await?.id;
+        let global = self.is_allowed(&mut tx, Area::Global, Level::Read).await?;
+        let own = self.is_allowed(&mut tx, Area::Project(project), Level::Read).await?;
+        if !global {
+            self.require(&mut tx, Area::Project(project), Level::Read).await?;
+        }
         let viewer = Viewer {
-            project,
+            project: own.then_some(project),
             branch: place.branch.as_deref(),
             session: query.session.as_deref(),
             kinds: (!query.kinds.is_empty()).then(|| query.kinds.iter().map(|kind| kind.as_str()).collect()),
-            global: self.is_allowed(&mut tx, Area::Global, Level::Read).await?,
+            global,
         };
         let total = bind_viewer!(sqlx::query_scalar::<_, i64>(visible!("count(*)", "", "")), viewer)
             .fetch_one(&mut *tx)
@@ -163,6 +168,8 @@ impl Store {
             }
             Err(reason) => Some(format!("searched by words only, not by meaning: {reason}")),
         };
+        let unread = (!own).then(|| format!("global memories only: there is no grant to read the project {project}"));
+        let degraded = [unread, degraded].into_iter().flatten().reduce(|all, next| format!("{all}; {next}"));
         let merged = merge(&lanes, query.limit.min(LIMIT_MAX));
         let words: Vec<&str> = stems.iter().map(|(word, _)| word.as_str()).collect();
         let results = hits(&mut tx, &viewer, &merged.best, &words).await?;
@@ -173,7 +180,7 @@ impl Store {
 
     /// Gives a meaning to the revisions that have none for the present model.
     pub async fn reindex(&self) -> Result<Reindexed> {
-        self.require_owner()?;
+        self.require_owner("reindex").await?;
         let model = self.model.as_ref().map_err(|reason| Error::ModelUnavailable(reason.clone()))?;
         let mut done = Reindexed::default();
         let mut after = Uuid::nil();

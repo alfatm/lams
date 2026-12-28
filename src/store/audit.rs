@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use futures_util::TryStreamExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgTransaction;
@@ -13,8 +14,6 @@ use super::{Home, Store};
 use crate::access::{Caller, hex};
 use crate::memory::{Draft, Source};
 use crate::{Error, Result};
-
-const PAGE: i64 = 1000;
 
 /// What happened. Never a text of a memory: the log outlives what is forgotten.
 #[derive(Debug, Clone, Default)]
@@ -181,11 +180,16 @@ impl Stored {
     }
 }
 
+struct Logged {
+    memory: Uuid,
+    digest: String,
+    parents: Vec<Uuid>,
+}
+
 /// What the log says should be there.
 #[derive(Default)]
 struct Expected {
-    /// The memory and the digest of each revision.
-    revisions: HashMap<Uuid, (Uuid, String)>,
+    revisions: HashMap<Uuid, Logged>,
     /// Revisions somebody has built on.
     replaced: HashSet<Uuid>,
     forgotten: HashSet<Uuid>,
@@ -198,8 +202,8 @@ impl Expected {
             self.forgotten.insert(memory);
         }
         if let (Some(revision), Some(digest)) = (entry.revision_id, entry.digest) {
-            self.replaced.extend(entry.previous);
-            self.revisions.insert(revision, (memory, digest));
+            self.replaced.extend(&entry.previous);
+            self.revisions.insert(revision, Logged { memory, digest, parents: entry.previous });
         }
     }
 }
@@ -207,7 +211,7 @@ impl Expected {
 impl Store {
     /// The newest entries first.
     pub async fn audit(&self, limit: i64) -> Result<Vec<Entry>> {
-        self.require_owner()?;
+        self.require_owner("audit_log").await?;
         let entries = sqlx::query_as::<_, Entry>("SELECT * FROM audit ORDER BY seq DESC LIMIT $1")
             .bind(limit)
             .fetch_all(&self.pool)
@@ -217,27 +221,32 @@ impl Store {
 
     /// Checks the chain, and the memories against it. `anchor` is a head noted down earlier.
     pub async fn verify(&self, anchor: Option<&str>) -> Result<Verified> {
-        self.require_owner()?;
+        self.require_owner("audit_verify").await?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
         let mut expected = Expected::default();
         let mut head = String::new();
         let mut seq = 0;
-        let mut anchored = anchor.is_none();
-        while let Some(page) = entries_after(&mut tx, seq).await? {
-            for entry in page {
-                seq += 1;
-                if entry.seq != seq {
-                    return Err(broken(format!("entry {seq} is missing")));
-                }
-                if entry.hash != entry.expected_hash(&head) {
-                    return Err(broken(format!("entry {seq} was changed, or one before it")));
-                }
-                head.clone_from(&entry.hash);
-                anchored |= anchor == Some(head.as_str());
-                expected.learn(entry);
+        // An empty log has an empty head.
+        let mut anchored = anchor.is_none_or(str::is_empty);
+        let mut entries = sqlx::query_as::<_, Entry>("SELECT * FROM audit ORDER BY seq").fetch(&mut *tx);
+        while let Some(entry) = entries.try_next().await? {
+            seq += 1;
+            if entry.seq < seq {
+                return Err(broken(format!("entry {} was added", entry.seq)));
             }
+            if entry.seq > seq {
+                return Err(broken(format!("entry {seq} is missing")));
+            }
+            let hash = entry.expected_hash(&head);
+            if entry.hash != hash {
+                return Err(broken(format!("entry {seq} was changed, or one before it")));
+            }
+            head = hash;
+            anchored |= anchor == Some(head.as_str());
+            expected.learn(entry);
         }
+        drop(entries);
         let recorded =
             sqlx::query_as::<_, (i64, String)>("SELECT seq, hash FROM audit_head").fetch_one(&mut *tx).await?;
         if recorded != (seq, head.clone()) {
@@ -271,51 +280,47 @@ fn broken(reason: String) -> Error {
     Error::AuditBroken(reason)
 }
 
-async fn entries_after(tx: &mut PgTransaction<'_>, seq: i64) -> Result<Option<Vec<Entry>>> {
-    let page = sqlx::query_as::<_, Entry>("SELECT * FROM audit WHERE seq > $1 ORDER BY seq LIMIT $2")
-        .bind(seq)
-        .bind(PAGE)
-        .fetch_all(&mut **tx)
-        .await?;
-    Ok((!page.is_empty()).then_some(page))
-}
-
-async fn revisions_after(tx: &mut PgTransaction<'_>, id: Uuid) -> Result<Option<Vec<Stored>>> {
-    let page = sqlx::query_as::<_, Stored>(
-        "SELECT r.id, r.memory_id, m.project_id, m.scope, m.scope_key, r.type AS kind, r.title, r.content, \
-         r.topic_key, r.pinned, r.review_at, r.expires_at, r.source, r.author, r.created_at, r.salt \
-         FROM revision r JOIN memory m ON m.id = r.memory_id WHERE r.id > $1 ORDER BY r.id LIMIT $2",
-    )
-    .bind(id)
-    .bind(PAGE)
-    .fetch_all(&mut **tx)
-    .await?;
-    Ok((!page.is_empty()).then_some(page))
-}
-
 /// Returns how many revisions there are.
 async fn verify_memories(tx: &mut PgTransaction<'_>, expected: &Expected) -> Result<usize> {
-    let mut found = HashSet::new();
-    let mut after = Uuid::nil();
-    while let Some(page) = revisions_after(tx, after).await? {
-        for revision in page {
-            let (id, memory) = (revision.id, revision.memory_id);
-            if expected.forgotten.contains(&memory) {
-                return Err(broken(format!("the memory {memory} was forgotten, but its text is back")));
-            }
-            let known = expected.revisions.get(&id).map(|(_, digest)| digest);
-            if known != Some(&revision.digest()) {
-                let what = if known.is_some() { "was changed" } else { "was written" };
-                return Err(broken(format!("the revision {id} of the memory {memory} {what} past LAMS")));
-            }
-            found.insert(id);
-            after = id;
-        }
+    let mut parents: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut rows =
+        sqlx::query_as::<_, (Uuid, Uuid)>("SELECT revision_id, parent_id FROM revision_parent").fetch(&mut **tx);
+    while let Some((revision, parent)) = rows.try_next().await? {
+        parents.entry(revision).or_default().push(parent);
     }
-    let living = expected.revisions.iter().filter(|(_, (memory, _))| !expected.forgotten.contains(memory));
+    drop(rows);
     let heads: HashSet<Uuid> =
         sqlx::query_scalar("SELECT revision_id FROM memory_head").fetch_all(&mut **tx).await?.into_iter().collect();
-    for (id, (memory, _)) in living {
+    let mut found = HashSet::new();
+    let mut revisions = sqlx::query_as::<_, Stored>(
+        "SELECT r.id, r.memory_id, m.project_id, m.scope, m.scope_key, r.type AS kind, r.title, r.content, \
+         r.topic_key, r.pinned, r.review_at, r.expires_at, r.source, r.author, r.created_at, r.salt \
+         FROM revision r JOIN memory m ON m.id = r.memory_id",
+    )
+    .fetch(&mut **tx);
+    while let Some(revision) = revisions.try_next().await? {
+        let (id, memory) = (revision.id, revision.memory_id);
+        if expected.forgotten.contains(&memory) {
+            return Err(broken(format!("the memory {memory} was forgotten, but its text is back")));
+        }
+        let Some(logged) = expected.revisions.get(&id) else {
+            return Err(broken(format!("the revision {id} of the memory {memory} was written past LAMS")));
+        };
+        let digest = revision.digest();
+        let own = parents.remove(&id).unwrap_or_default();
+        let same_parents = own.len() == logged.parents.len() && own.iter().all(|id| logged.parents.contains(id));
+        if logged.digest != digest || !same_parents {
+            return Err(broken(format!("the revision {id} of the memory {memory} was changed past LAMS")));
+        }
+        found.insert(id);
+    }
+    drop(revisions);
+    let mut living = HashSet::new();
+    for (id, Logged { memory, .. }) in &expected.revisions {
+        if expected.forgotten.contains(memory) {
+            continue;
+        }
+        living.insert(*memory);
         if !found.contains(id) {
             return Err(broken(format!("the revision {id} of the memory {memory} has vanished")));
         }
@@ -323,14 +328,14 @@ async fn verify_memories(tx: &mut PgTransaction<'_>, expected: &Expected) -> Res
             return Err(broken(format!("the memory {memory} does not show its current revision")));
         }
     }
-    let tombstones: HashSet<Uuid> = sqlx::query_scalar("SELECT id FROM memory WHERE forgotten_at IS NOT NULL")
+    let memories = sqlx::query_as::<_, (Uuid, bool)>("SELECT id, forgotten_at IS NOT NULL FROM memory")
         .fetch_all(&mut **tx)
-        .await?
-        .into_iter()
-        .collect();
-    let differs = tombstones.symmetric_difference(&expected.forgotten).next();
-    match differs {
-        Some(memory) => Err(broken(format!("the log and the tombstone of the memory {memory} differ"))),
+        .await?;
+    let ids = |forgotten: bool| memories.iter().filter(move |memory| memory.1 == forgotten).map(|memory| memory.0);
+    let (kept, tombstones): (HashSet<Uuid>, HashSet<Uuid>) = (ids(false).collect(), ids(true).collect());
+    let mut differing = tombstones.symmetric_difference(&expected.forgotten).chain(kept.symmetric_difference(&living));
+    match differing.next() {
+        Some(memory) => Err(broken(format!("the memory {memory} is not as the log left it, kept or forgotten"))),
         None => Ok(found.len()),
     }
 }

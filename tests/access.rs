@@ -2,9 +2,11 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{database, draft, nowhere, remote, retitle, sql};
 use lams::access::{Area, Level};
-use lams::memory::{Changes, Scope, Source};
+use lams::memory::{Changes, Draft, Scope, Source};
 use lams::store::Store;
 use lams::store::search::Query;
 use sqlx::postgres::PgConnectOptions;
@@ -82,6 +84,78 @@ async fn only_the_owner_administers() {
     assert_eq!(code(writer.reindex().await), "forbidden");
     let new = lams::store::Binding::New("Mine".into());
     assert_eq!(code(writer.bind(&nowhere(), new).await), "forbidden");
+    let log = owner.audit(8).await.unwrap();
+    assert!(log.iter().all(|entry| entry.actor == "writer" && entry.result == "forbidden"), "{log:?}");
+}
+
+#[tokio::test]
+async fn a_refusal_tells_nothing_about_a_foreign_project() {
+    let (_, owner) = database().await;
+    let place = remote("host/acme/api");
+    owner.save(&place, &Scope::Project, &draft("Lantern")).await.unwrap();
+    let stranger = agent(&owner, "stranger", &[]).await;
+    let moved = lams::project::Place { path: place.path.clone(), ..remote("host/acme/new") };
+    let bare = lams::project::Place { remote: None, ..place.clone() };
+    assert_eq!(code(owner.resolve(&moved).await), "project_ambiguous");
+    assert_eq!(code(owner.resolve(&bare).await), "project_unresolved");
+    for place in [&place, &moved, &bare] {
+        assert_eq!(code(stranger.resolve(place).await), "forbidden");
+        assert_eq!(code(stranger.save(place, &Scope::Project, &draft("New")).await), "forbidden");
+    }
+    assert_eq!(owner.audit(6).await.unwrap().iter().filter(|entry| entry.result == "forbidden").count(), 6);
+}
+
+#[tokio::test]
+async fn a_grant_on_the_global_memories_alone_finds_them_and_says_so() {
+    let (_, owner) = database().await;
+    let place = remote("host/acme/api");
+    owner.save(&place, &Scope::Project, &draft("Lantern of ours")).await.unwrap();
+    owner.save(&place, &Scope::Global, &draft("Lantern for all")).await.unwrap();
+    let guest = agent(&owner, "guest", &[(Area::Global, Level::Read)]).await;
+    let query = Query { text: "lantern".into(), limit: 9, ..Query::default() };
+    let found = guest.search(&place, &query).await.unwrap();
+    assert_eq!(found.results.iter().map(|hit| hit.title.as_str()).collect::<Vec<_>>(), ["Lantern for all"]);
+    assert!(found.degraded.unwrap().contains("global memories only"));
+}
+
+/// The save has passed the check of its rights and waits for something else.
+#[tokio::test]
+async fn nothing_is_written_after_a_right_was_taken_away() {
+    for revoked in [true, false] {
+        let (options, owner) = database().await;
+        let place = remote("host/acme/api");
+        let project = owner.resolve(&place).await.unwrap();
+        let bot = agent(&owner, "bot", &[(Area::Project(project.id), Level::Write)]).await;
+        let mut other = sql(&options).await;
+        other.execute("BEGIN").await.unwrap();
+        other.execute("SELECT 1 FROM project FOR UPDATE").await.unwrap();
+        let save = tokio::spawn(async move { bot.save(&place, &Scope::Project, &draft("Late")).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let admin = owner.clone();
+        let taken = tokio::spawn(async move {
+            if revoked { admin.revoke("bot").await } else { admin.grant("bot", Area::Project(project.id), None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!taken.is_finished(), "revoked: {revoked}");
+        other.execute("ROLLBACK").await.unwrap();
+        save.await.unwrap().unwrap();
+        taken.await.unwrap().unwrap();
+        assert_eq!(owner.audit(2).await.unwrap()[1].action, "save");
+    }
+}
+
+#[tokio::test]
+async fn a_healthy_database_is_never_called_changed() {
+    let (_, owner) = database().await;
+    let empty = owner.verify(None).await.unwrap().head;
+    for time in ["1999-12-31T23:59:59.1234567Z", "1960-01-01T00:00:00.0000001Z", "2027-01-01T00:00:00.123456789Z"] {
+        let time = time.parse().ok();
+        let draft = Draft { review_at: time, expires_at: time, ..draft("Times") };
+        owner.save(&nowhere(), &Scope::Global, &draft).await.unwrap();
+        owner.verify(None).await.unwrap();
+    }
+    // The head noted down before the first entry.
+    owner.verify(Some(&empty)).await.unwrap();
 }
 
 #[tokio::test]
@@ -181,8 +255,20 @@ async fn a_change_past_lams_is_noticed() {
         ("DELETE FROM revision WHERE title = 'One'", "has vanished"),
         ("DELETE FROM memory_head", "does not show its current revision"),
         ("INSERT INTO memory_head SELECT memory_id, id FROM revision WHERE title = 'One'", "does not show its current"),
-        ("UPDATE memory SET forgotten_at = NULL", "tombstone"),
-        ("UPDATE memory SET forgotten_at = now()", "tombstone"),
+        ("UPDATE memory SET forgotten_at = NULL", "kept or forgotten"),
+        ("UPDATE memory SET forgotten_at = now()", "kept or forgotten"),
+        ("INSERT INTO memory (id, scope) VALUES (gen_random_uuid(), 'global')", "kept or forgotten"),
+        ("DELETE FROM revision_parent", "was changed past LAMS"),
+        ("UPDATE revision_parent SET parent_id = revision_id", "was changed past LAMS"),
+        ("INSERT INTO revision_parent SELECT id, id FROM revision WHERE title = 'One'", "was changed past LAMS"),
+        // Below every id and number that LAMS gives.
+        ("UPDATE audit SET seq = -1 WHERE seq = 2", "entry -1 was added"),
+        (
+            "INSERT INTO revision SELECT '00000000-0000-0000-0000-000000000000', memory_id, type, title, content, \
+             topic_key, pinned, review_at, expires_at, source, author, created_at, salt, words, stems FROM revision \
+             WHERE title = 'One'",
+            "was written past LAMS",
+        ),
     ] {
         let Scene { options, owner, .. } = scene().await;
         sql(&options).await.execute(AssertSqlSafe(change)).await.unwrap();

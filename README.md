@@ -99,16 +99,20 @@ lams principal revoke claude                               # at once and for goo
 LAMS_TOKEN=<token> lams search "retries"
 ```
 
-Binding projects, principals, the audit and `reindex` stay with the owner.
+Binding projects, principals, the audit and `reindex` stay with the owner. A refusal names the project it is about, so
+that the owner knows what to grant.
 
 ### Audit
 
-Every change, refused access and refused secret is in a log with its author, but without any text of a memory. Reading
-is not logged. `lams audit log` shows it.
+Every change of a memory, a binding or a principal is in a log with its author, and so are refused accesses and secrets
+refused in a memory. The log never holds a text of a memory. Reading is not logged. `lams audit log` shows it.
 
 `lams audit verify` finds entries, memories and tombstones that were changed, added or removed past LAMS. It prints the
 `head` of the log. Keep that somewhere else: `lams audit verify --head <head>` later proves that nothing up to there
 was rewritten or cut off. Without it, somebody with full access to the database can rewrite the log as a whole.
+
+Not checked: principals, grants and bindings themselves, and what the search derives from the texts. The log only tells
+which of them went through LAMS.
 
 ## Development
 

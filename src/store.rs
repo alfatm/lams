@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::types::Json;
@@ -117,15 +117,37 @@ impl Store {
 
     /// The project of a place; one with a remote is created on first sight.
     pub async fn resolve(&self, place: &Place) -> Result<Project> {
+        let project = self.try_resolve(place).await;
+        match project {
+            Ok(project) => Ok(project),
+            Err(error) => Err(self.refused(Event::new("resolve"), error).await),
+        }
+    }
+
+    async fn try_resolve(&self, place: &Place) -> Result<Project> {
         let mut tx = self.pool.begin().await?;
-        let project = resolve(&mut tx, place).await?;
+        let project = self.project_of(&mut tx, place).await?;
         self.require(&mut tx, Area::Project(project.id), Level::Read).await?;
         tx.commit().await?;
         Ok(project)
     }
 
+    /// Like [`resolve`], but its errors tell only about projects that the caller may read.
+    async fn project_of(&self, tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
+        let project = resolve(tx, place).await;
+        let told = match &project {
+            Err(Error::ProjectAmbiguous { bound, other, .. }) => [Some(*bound), *other],
+            Err(Error::ProjectUnresolved { former, .. }) => [*former, None],
+            _ => [None, None],
+        };
+        for id in told.into_iter().flatten() {
+            self.require(tx, Area::Project(id), Level::Read).await?;
+        }
+        project
+    }
+
     pub async fn bind(&self, place: &Place, binding: Binding) -> Result<Project> {
-        self.require_owner()?;
+        self.require_owner("bind").await?;
         let (kind, key) = match &place.remote {
             Some(remote) => ("remote", remote),
             None => ("path", &place.path),
@@ -205,7 +227,7 @@ impl Store {
         // In this transaction, so that the project cannot be bound elsewhere before the memory is in it.
         let project = match scope {
             Scope::Global => None,
-            Scope::Project | Scope::Branch(_) | Scope::Session(_) => Some(resolve(&mut tx, place).await?.id),
+            Scope::Project | Scope::Branch(_) | Scope::Session(_) => Some(self.project_of(&mut tx, place).await?.id),
         };
         self.require(&mut tx, Area::of_memory(project), Level::Write).await?;
         let (scope, scope_key) = scope.columns();
@@ -387,6 +409,9 @@ async fn insert_revision(
     meaning: Option<Vec<f32>>,
 ) -> Result<String> {
     let (salt, created_at) = (Uuid::new_v4(), Utc::now());
+    // As exact as the database keeps them, or the digest would not match what is read back.
+    let stored = |time: Option<DateTime<Utc>>| time.map(|time| time.trunc_subsecs(6));
+    let draft = &Draft { review_at: stored(draft.review_at), expires_at: stored(draft.expires_at), ..draft.clone() };
     let title = words::plain(&draft.title);
     let about = [&draft.topic_key, &draft.source.file, &draft.source.symbol];
     let about = words::plain(&about.into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join(" "));
@@ -468,12 +493,8 @@ async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
             Ok(project)
         }
         (None, None, None) => {
-            let mut reason = "it has no `origin` remote that means the same repository on every host".to_owned();
-            let former = by_former_remote(tx, place).await?;
-            if let Some(former) = former {
-                reason.push_str(&format!("; with its former remote it led to the project {}", former.id));
-            }
-            Err(Error::ProjectUnresolved { path: place.path.clone(), reason })
+            let former = by_former_remote(tx, place).await?.map(|project| project.id);
+            Err(Error::ProjectUnresolved { path: place.path.clone(), former })
         }
     }
 }

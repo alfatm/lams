@@ -36,10 +36,16 @@ pub enum Error {
     #[error("cannot read the repository at {path}: {reason}")]
     RepositoryUnreadable { path: String, reason: String },
     #[error(
-        "cannot tell which project {path} belongs to: {reason}. For a new project run `{bind} --new <name>`, for an \
-         existing one `{bind} --project <id>`", bind = bind_command(path)
+        "cannot tell which project {path} belongs to: it has no `origin` remote that means the same repository on every \
+         host{}. For a new project run `{bind} --new <name>`, for an existing one `{bind} --project <id>`",
+        former.map(|id| format!("; with its former remote it led to the project {id}")).unwrap_or_default(),
+        bind = bind_command(path)
     )]
-    ProjectUnresolved { path: String, reason: String },
+    ProjectUnresolved {
+        path: String,
+        /// The project it led to while it had a remote.
+        former: Option<Uuid>,
+    },
     #[error("{}", ambiguous(path, *bound, remote, *other, *other_holds))]
     ProjectAmbiguous {
         path: String,
