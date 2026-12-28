@@ -116,6 +116,11 @@ async fn a_grant_on_the_global_memories_alone_finds_them_and_says_so() {
     let found = guest.search(&place, &query).await.unwrap();
     assert_eq!(found.results.iter().map(|hit| hit.title.as_str()).collect::<Vec<_>>(), ["Lantern for all"]);
     assert!(found.degraded.unwrap().contains("global memories only"));
+    // The same in a directory without a project, also when it had one that the guest may not know of.
+    let bare = lams::project::Place { remote: None, ..place.clone() };
+    owner.resolve(&place).await.unwrap();
+    let found = guest.search(&bare, &query).await.unwrap();
+    assert_eq!(found.results.iter().map(|hit| hit.title.as_str()).collect::<Vec<_>>(), ["Lantern for all"]);
     let entries = owner.verify(None).await.unwrap().entries;
     guest.search(&remote("host/acme/unseen"), &query).await.unwrap();
     assert_eq!(owner.verify(None).await.unwrap().entries, entries);

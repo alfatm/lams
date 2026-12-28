@@ -42,7 +42,7 @@ impl Config {
 pub fn token(directory: &Path, principal: &str) -> Result<String> {
     let path = token_path(directory, principal)?;
     let token = private_file(&path)?;
-    token.ok_or_else(|| invalid(&path, "there is no such file; `lams principal add` makes a token"))
+    token.ok_or_else(|| invalid(&path, "there is no such file; `lams connect` or `lams principal add` makes a token"))
 }
 
 pub fn token_path(directory: &Path, principal: &str) -> Result<PathBuf> {

@@ -357,9 +357,6 @@ struct ReviseArgs {
     source: SourceArgs,
 }
 
-/// More than any agent sends.
-const HOOK_INPUT_MAX: u64 = 1024 * 1024;
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
@@ -379,6 +376,11 @@ async fn main() -> ExitCode {
         Ok(ref said) if is_hook => said.clone(),
         _ => envelope(&result),
     };
+    if is_hook {
+        println!("{answer}");
+        // Whatever still hangs must not keep the agent waiting.
+        std::process::exit(0);
+    }
     if serves_mcp {
         eprintln!("{answer}");
     } else {
@@ -469,11 +471,7 @@ async fn run(cli: Cli) -> Result<Value> {
             let program = program.to_string_lossy();
             connect::connect(&Homes::of_user()?, &options, access(&settings)?, &url, &program).await
         }
-        Command::Hook(HookCommand::SessionStart) => {
-            let mut input = String::new();
-            _ = std::io::stdin().take(HOOK_INPUT_MAX).read_to_string(&mut input);
-            Ok(hook::session_start(access(&settings), &input).await)
-        }
+        Command::Hook(HookCommand::SessionStart) => Ok(hook::session_start(access(&settings)).await),
         Command::Serve { listen } => {
             // A token here would seem to stand in for those of the clients.
             if settings.principal.is_some() || std::env::var_os("LAMS_TOKEN").is_some() {

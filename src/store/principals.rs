@@ -38,52 +38,65 @@ impl Store {
 
     /// Returns the token. Nobody can read it later.
     pub async fn add_principal(&self, name: &str) -> Result<String> {
+        let token = new_token();
+        self.enroll(name, &token, None).await?;
+        Ok(token)
+    }
+
+    /// Adds a principal whose token is kept already, together with its first grant.
+    pub async fn enroll(&self, name: &str, token: &str, grant: Option<(Area, Level)>) -> Result<()> {
         self.require_owner("principal_add").await?;
         gate::check_name(name)?;
-        let token = new_token();
         let mut tx = self.pool.begin().await?;
         let added = sqlx::query(
             "INSERT INTO principal (id, name, token_hash) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING",
         )
         .bind(Uuid::new_v4())
         .bind(name)
-        .bind(token_hash(&token))
+        .bind(token_hash(token))
         .execute(&mut *tx)
         .await?;
         if added.rows_affected() == 0 {
             return Err(Error::invalid("name", "a principal with this name exists, also if it is revoked"));
         }
         record(&mut tx, &self.caller, Event { subject: Some(name.into()), ..Event::new("principal_add") }).await?;
+        if let Some((area, level)) = grant {
+            self.set_grant(&mut tx, name, area, Some(level)).await?;
+        }
         tx.commit().await?;
-        Ok(token)
+        Ok(())
     }
 
     /// Replaces what was granted for this area; `None` takes it away.
     pub async fn grant(&self, name: &str, area: Area, level: Option<Level>) -> Result<()> {
         self.require_owner("grant").await?;
         let mut tx = self.pool.begin().await?;
-        let principal = lock_principal(&mut tx, name).await?;
+        self.set_grant(&mut tx, name, area, level).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn set_grant(&self, tx: &mut PgTransaction<'_>, name: &str, area: Area, level: Option<Level>) -> Result<()> {
+        let principal = lock_principal(tx, name).await?;
         if let Area::Project(id) = area {
-            project_by_id(&mut tx, id).await?.ok_or(Error::ProjectNotFound(id))?;
+            project_by_id(tx, id).await?.ok_or(Error::ProjectNotFound(id))?;
         }
         sqlx::query("DELETE FROM access_grant WHERE principal_id = $1 AND area = $2")
             .bind(principal)
             .bind(area.key())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         if let Some(level) = level {
             sqlx::query("INSERT INTO access_grant (principal_id, area, level) VALUES ($1, $2, $3)")
                 .bind(principal)
                 .bind(area.key())
                 .bind(level.as_str())
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
         let level = level.map_or("none", Level::as_str);
         let subject = Some(format!("{name}: {level} on {}", area.key()));
-        record(&mut tx, &self.caller, Event { subject, ..Event::new("grant") }).await?;
-        tx.commit().await?;
-        Ok(())
+        record(tx, &self.caller, Event { subject, ..Event::new("grant") }).await
     }
 
     /// The token stops working at once and for good.

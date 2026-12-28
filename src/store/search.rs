@@ -259,7 +259,7 @@ impl Store {
         let (project, bound) = match found {
             Ok((project, bound)) => (project.id, bound),
             // Outside a project the preferences of the user hold too.
-            Err(error @ Error::ProjectUnresolved { .. }) if global => {
+            Err(error @ (Error::ProjectUnresolved { .. } | Error::Forbidden { .. })) if global => {
                 let viewer = Viewer { project: None, branch, session, kinds, global };
                 return Ok(Sight { viewer, bound: None, unread: Some(format!("global memories only: {error}")) });
             }

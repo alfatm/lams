@@ -100,12 +100,17 @@ async fn an_agent_saves_finds_revises_and_hands_over() {
     assert_eq!(first["data"]["id"], second["data"]["id"]);
     let repeated = agent.call("mem_summary", &json!({ "title": "Token storage", "content": "All done" }));
     assert_eq!(repeated["data"], second["data"]);
+    let named = json!({ "title": "Another session", "content": "x", "session": "s-2" });
+    let another = agent.call("mem_summary", &named);
+    assert_ne!(another["data"]["id"], second["data"]["id"]);
+    let another = agent.call("mem_get", &json!({ "id": another["data"]["id"] }));
+    assert_eq!(another["data"]["current"][0]["source"]["session"], "s-2");
     agent.stop();
 
     let mut next = Agent::start(&url(&options), directory.path(), None);
     let context = next.call("mem_context", &json!({}));
     let known: Vec<_> = context["data"]["memories"].as_array().unwrap().iter().map(|hit| &hit["snippet"]).collect();
-    assert_eq!(known, ["All done", "Files leaked twice through backups"]);
+    assert_eq!(known, ["x", "All done", "Files leaked twice through backups"]);
     let forget = json!({ "id": id, "expected_revisions": [read["data"]["current"][0]["revision"]] });
     assert_eq!(next.call("mem_forget", &forget)["ok"], true);
     assert_eq!(next.call("mem_get", &json!({ "id": id }))["error"]["code"], "forgotten");

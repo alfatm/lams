@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
-use crate::access::{Area, Level};
+use crate::access::{Area, Caller, Level, new_token};
 use crate::config::{self, Access, Config};
 use crate::store::Store;
 use crate::{Error, Result};
@@ -68,6 +68,9 @@ impl Homes {
     }
 }
 
+/// Every file of ours says who wrote it.
+const MARK: &str = "Written by `lams connect";
+
 /// One file as it is to be.
 struct Planned {
     path: PathBuf,
@@ -117,7 +120,7 @@ impl Planned {
         }
         let failed = |error: std::io::Error| Error::invalid("file", format!("{}: {error}", self.path.display()));
         // Behind a link, as with settings kept in Git, the link stays.
-        let path = self.path.canonicalize().unwrap_or_else(|_| self.path.clone());
+        let path = if self.path.is_symlink() { self.path.canonicalize().map_err(failed)? } else { self.path.clone() };
         let directory = path.parent().unwrap_or(Path::new("/"));
         std::fs::create_dir_all(directory).map_err(failed)?;
         let mut file = tempfile::NamedTempFile::new_in(directory).map_err(failed)?;
@@ -149,10 +152,13 @@ fn read(path: &Path) -> Result<Option<String>> {
 fn with_entry(text: &str, keys: &[&str], entry: &Value) -> std::result::Result<String, String> {
     let whole: Value = serde_json::from_str(text).map_err(|_| "it is not plain JSON".to_owned())?;
     let pointer: String = keys.iter().map(|key| format!("/{key}")).collect();
-    match whole.pointer(&pointer) {
-        Some(there) if there == entry => return Ok(text.to_owned()),
-        Some(_) => return Err(format!("it has another {} already", keys.join("."))),
+    let there = whole.pointer(&pointer);
+    match there {
         None => {}
+        // Whatever else the user or the agent has added to it stays.
+        Some(there) if starts(there) == starts(entry) => return Ok(text.to_owned()),
+        Some(there) if is_ours(there, entry) => {}
+        Some(_) => return Err(format!("it has another {} already", keys.join("."))),
     }
     // Down to the innermost object that exists.
     let mut object = text.trim();
@@ -164,24 +170,50 @@ fn with_entry(text: &str, keys: &[&str], entry: &Value) -> std::result::Result<S
         object = inner.get();
         missing = rest;
     }
-    let depth = keys.len() - missing.len() + 1;
-    let (key, wrapped) = missing.split_first().ok_or("it has the entry already")?;
-    let value = wrapped.iter().rev().fold(entry.clone(), |value, key| json!({ *key: value }));
-    let value = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
-    let indent = "  ".repeat(depth);
-    let value = value.replace('\n', &format!("\n{indent}"));
+    let depth = keys.len() - missing.len();
+    let indented =
+        |value: &Value, depth: usize| format!("{value:#}").replace('\n', &format!("\n{}", "  ".repeat(depth)));
     // `object` is a part of `text`, so its place there is known.
-    let start = object.as_ptr() as usize - text.as_ptr() as usize + 1;
-    let (before, after) = text.split_at(start);
-    let is_empty = after.trim_start().starts_with('}');
-    let end = if is_empty { format!("\n{}", "  ".repeat(depth - 1)) } else { ",".to_owned() };
-    let after = if is_empty { after.trim_start() } else { after };
-    let changed = format!("{before}\n{indent}{}: {value}{end}{after}", json!(key));
+    let start = object.as_ptr() as usize - text.as_ptr() as usize;
+    let changed = match missing.split_first() {
+        // An earlier entry of ours, which `object` is by now.
+        None => format!("{}{}{}", &text[..start], indented(entry, depth), &text[start + object.len()..]),
+        Some((key, wrapped)) => {
+            let value = wrapped.iter().rev().fold(entry.clone(), |value, key| json!({ *key: value }));
+            let (before, after) = text.split_at(start + 1);
+            let is_empty = after.trim_start().starts_with('}');
+            let end = if is_empty { format!("\n{}", "  ".repeat(depth)) } else { ",".to_owned() };
+            let after = if is_empty { after.trim_start() } else { after };
+            let indent = "  ".repeat(depth + 1);
+            format!("{before}\n{indent}{}: {}{end}{after}", json!(key), indented(&value, depth + 1))
+        }
+    };
     let read_again: Value = serde_json::from_str(&changed).map_err(|error| error.to_string())?;
     if read_again.pointer(&pointer) != Some(entry) {
         return Err("the entry does not fit in".to_owned());
     }
     Ok(changed)
+}
+
+/// The program and the arguments that an entry starts, however the agent spells it.
+fn starts(entry: &Value) -> Option<Vec<&str>> {
+    // T3 Code rewrites its entries this way when it saves its settings.
+    let entry = entry.get("transport").unwrap_or(entry);
+    let command = entry.get("command")?;
+    let args = entry.get("args").and_then(Value::as_array).into_iter().flatten();
+    match command {
+        Value::Array(command) => command.iter().map(Value::as_str).collect(),
+        _ => std::iter::once(command).chain(args).map(Value::as_str).collect(),
+    }
+}
+
+/// Whether we wrote the entry, for another principal or from another place, and nobody has added to it.
+fn is_ours(there: &Value, entry: &Value) -> bool {
+    let keys = |value: &Value| value.as_object().map(|object| object.keys().cloned().collect::<Vec<_>>());
+    let program = |parts: &[&str]| parts.first().is_some_and(|program| Path::new(program).ends_with("lams"));
+    let command = starts(there);
+    let ours = command.is_some_and(|parts| program(&parts) && matches!(parts[1..], ["--as", _, "mcp"]));
+    ours && keys(there) == keys(entry)
 }
 
 #[derive(Debug, Clone)]
@@ -208,9 +240,7 @@ fn plan(homes: &Homes, agent: Agent, lams: &[&str]) -> Result<(Vec<Planned>, Vec
         Agent::ClaudeCode => {
             let plugin = homes.claude_plugin();
             let manifest = plugin.join(".claude-plugin/plugin.json");
-            if plugin.exists() && !manifest.exists() {
-                return Err(Error::invalid("agent", format!("{} is something else", plugin.display())));
-            }
+            require_ours(&plugin, &manifest)?;
             let hook = hook.iter().map(|part| quoted(part)).collect::<Vec<_>>().join(" ");
             let hook = json!({ "type": "command", "command": hook, "timeout": 10 });
             // A resumed or forked session has the notes in its context already.
@@ -229,13 +259,16 @@ fn plan(homes: &Homes, agent: Agent, lams: &[&str]) -> Result<(Vec<Planned>, Vec
             ]
         }
         Agent::Opencode => {
+            let plugin = homes.opencode.join("plugins/lams");
+            let script_path = plugin.join("server.js");
+            require_ours(&plugin, &script_path)?;
             let placeholder = "[/* the command of `lams hook session-start` */]";
             let script = include_str!("../assets/opencode/server.js").replace(placeholder, &json!(hook).to_string());
             notes.push(
                 "OpenCode loads it after `opencode reload`. To take it back, delete plugins/lams and mcp.servers.lams",
             );
             vec![
-                Planned::own(homes.opencode.join("plugins/lams/server.js"), script)?,
+                Planned::own(script_path, script)?,
                 Planned::entry(
                     homes.opencode_settings(),
                     &["mcp", "servers", "lams"],
@@ -265,6 +298,16 @@ fn plan(homes: &Homes, agent: Agent, lams: &[&str]) -> Result<(Vec<Planned>, Vec
     Ok((files, notes))
 }
 
+/// A directory of this name that LAMS did not make belongs to somebody else.
+fn require_ours(directory: &Path, marked: &Path) -> Result<()> {
+    let text = read(marked)?.unwrap_or_default();
+    if directory.exists() && !text.contains(MARK) {
+        let reason = format!("{} is not from LAMS; move it away first", directory.display());
+        return Err(Error::invalid("agent", reason));
+    }
+    Ok(())
+}
+
 /// `url` is the address of the database that the caller uses; `lams` is the program to start.
 pub async fn connect(homes: &Homes, options: &Options, access: Access, url: &str, lams: &str) -> Result<Value> {
     let agent = options.agent;
@@ -277,13 +320,12 @@ pub async fn connect(homes: &Homes, options: &Options, access: Access, url: &str
             return Err(Error::invalid("config", format!("{}: {reason}", homes.config.join("config.json").display())));
         }
         Some(_) => {}
-        None => files.push(Planned {
-            path: homes.config.join("config.json"),
-            before: None,
-            after: pretty(&json!({ "database_url": url })),
-            shown: json!("the address of the database"),
-            private: true,
-        }),
+        None => {
+            let path = homes.config.join("config.json");
+            let after = pretty(&json!({ "database_url": url }));
+            let shown = json!("the address of the database");
+            files.insert(0, Planned { before: read(&path)?, path, after, shown, private: true });
+        }
     }
     let store = access.open().await?;
     let is_new = is_new(homes, &store, &access, principal).await?;
@@ -294,16 +336,15 @@ pub async fn connect(homes: &Homes, options: &Options, access: Access, url: &str
     }
     if !options.dry_run {
         if is_new {
-            let token = store.add_principal(principal).await?;
-            Planned {
-                path: config::token_path(&homes.config, principal)?,
-                before: None,
-                after: token,
-                shown: Value::Null,
-                private: true,
+            // The file first: a token that only the database has is lost for good, while one that only the file has is
+            // used by the next run.
+            let path = config::token_path(&homes.config, principal)?;
+            if !path.exists() {
+                let (after, shown) = (new_token(), Value::Null);
+                Planned { path, before: None, after, shown, private: true }.write()?;
             }
-            .write()?;
-            store.grant(principal, Area::All, Some(Level::Write)).await?;
+            let token = config::token(&homes.config, principal)?;
+            store.enroll(principal, &token, Some((Area::All, Level::Write))).await?;
         }
         files.iter().try_for_each(Planned::write)?;
     }
@@ -325,14 +366,17 @@ async fn is_new(homes: &Homes, store: &Store, access: &Access, principal: &str) 
     match (known, path.exists()) {
         (false, false) => Ok(true),
         (true, false) => Err(other(&format!("{principal} exists, but its token is not in {}", path.display()))),
-        (_, true) => {
+        (known, true) => {
             let token = config::token(&homes.config, principal)?;
-            let own = Access { token: Some(token), ..access.clone() };
-            own.open().await.map_err(|error| match error {
-                Error::TokenRefused => other(&format!("the token in {} is unknown or revoked", path.display())),
-                error => error,
-            })?;
-            Ok(false)
+            let signed_in = Access { token: Some(token), ..access.clone() }.open().await;
+            match signed_in.as_ref().map(Store::caller) {
+                Ok(Caller::Principal { name, .. }) if name == principal => Ok(false),
+                Ok(_) => Err(other(&format!("the token in {} is of somebody else", path.display()))),
+                // Left by a run that did not finish, or by another database.
+                Err(Error::TokenRefused) if !known => Ok(true),
+                Err(Error::TokenRefused) => Err(other(&format!("the token in {} was revoked", path.display()))),
+                Err(_) => signed_in.map(|_| false),
+            }
         }
     }
 }
@@ -370,6 +414,15 @@ mod tests {
         ] {
             assert_eq!(with_entry(text, &keys, &entry).unwrap(), wanted);
         }
+        // One of ours is brought up to date; what somebody has added to it stays.
+        let of = |name: &str| json!({ "command": "/bin/lams", "args": ["--as", name, "mcp"] });
+        let old = with_entry(kept, &keys, &of("old")).unwrap();
+        assert_eq!(with_entry(&old, &keys, &of("new")).unwrap(), with_entry(kept, &keys, &of("new")).unwrap());
+        let rewritten = json!({ "enabled": false, "transport": { "type": "stdio", "command": "/bin/lams", "args": ["--as", "a", "mcp"], "env": [] } });
+        let rewritten = json!({ "mcpServers": { "lams": rewritten } }).to_string();
+        assert_eq!(with_entry(&rewritten, &keys, &of("a")).unwrap(), rewritten);
+        assert!(with_entry(&rewritten, &keys, &of("b")).is_err());
+
         for refused in ["", "// a comment\n{}", "[]", "{\"mcpServers\": 1}", "{\"mcpServers\": {\"lams\": {}}}"] {
             assert!(with_entry(refused, &keys, &entry).is_err(), "{refused}");
         }

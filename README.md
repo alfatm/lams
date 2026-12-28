@@ -72,7 +72,7 @@ lams connect claude-code
 - The agent becomes a principal of its own, with a token in the settings of LAMS and the right to read and write every
   project. Narrow it with `lams principal ungrant` and `grant`; `lams principal revoke` shuts it out.
 - In the files of others LAMS adds its entry and leaves the rest as it is. It refuses a file with comments, and one that
-  has another `lams` already.
+  has a `lams` of somebody else.
 - Claude Code and OpenCode bring their own connection into T3 Code. Connect `t3code` only for agents that have none,
   or the others see the tools twice.
 - Without the database an agent is told so within three seconds and works on.
@@ -93,8 +93,8 @@ In a directory that belongs to no project the search and the context show the gl
 Everything else stays with you and the command line. An agent starts without the database too: its calls answer
 `database_unavailable` until the database is back. After `lams model install` restart what is running.
 
-A session has the name that the agent was told at its start. Without one it is one run of `lams mcp`, or what `LAMS_SESSION`
-says.
+A session is one run of `lams mcp`, or what `LAMS_SESSION` says. A summary goes under the name that the agent was told at
+the start instead, so that a resumed session goes on with its own.
 
 ### HTTP
 

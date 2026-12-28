@@ -83,6 +83,10 @@ impl Store {
         Self { caller, ..self }
     }
 
+    pub fn caller(&self) -> &Caller {
+        &self.caller
+    }
+
     /// A principal cannot write in another name.
     fn author(&self, claimed: String) -> String {
         match &self.caller {

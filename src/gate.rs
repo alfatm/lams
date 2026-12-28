@@ -31,8 +31,8 @@ pub(crate) fn check_limits(draft: &Draft) -> Result<()> {
     if draft.title.chars().count() > TITLE_MAX_CHARS {
         return Err(Error::invalid("title", format!("longer than {TITLE_MAX_CHARS} characters")));
     }
-    if draft.title.contains('\n') {
-        return Err(Error::invalid("title", "it must be one line"));
+    if draft.title.contains(|letter: char| letter.is_control() || "\u{2028}\u{2029}".contains(letter)) {
+        return Err(Error::invalid("title", "it must be one line without control characters"));
     }
     if draft.content.len() > CONTENT_MAX_BYTES {
         return Err(Error::invalid("content", format!("longer than {CONTENT_MAX_BYTES} bytes")));
