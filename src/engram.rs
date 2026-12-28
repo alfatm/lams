@@ -126,27 +126,38 @@ fn memory(observation: Observation, project: Uuid) -> std::result::Result<Memory
     }
     let time = |text: &str| time(text).ok_or("it has a time that cannot be read");
     let updated_at = time(&observation.updated_at)?;
-    let is_personal = observation.scope == "personal";
+    let is_global = ["global", "personal"].contains(&observation.scope.as_str());
     let given = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+    let (review_after, successor) = (given(observation.review_after), given(observation.superseded_by_sync_id));
+    let id = [
+        "revision",
+        sync_id,
+        &observation.updated_at,
+        &observation.revision_count.to_string(),
+        // Engram changes these without a new `updated_at`. No text goes in: the id stays after the text is forgotten.
+        &observation.pinned.to_string(),
+        review_after.as_deref().unwrap_or_default(),
+        successor.as_deref().unwrap_or_default(),
+    ];
     let revision = Revision {
-        revision: id_of(&["revision", sync_id, &observation.updated_at, &observation.revision_count.to_string()]),
+        revision: id_of(&id),
         parents: Vec::new(),
         kind: kind(&observation.kind).as_str().into(),
         title: observation.title,
         content: observation.content,
         topic_key: given(observation.topic_key),
         pinned: observation.pinned,
-        review_at: given(observation.review_after).as_deref().map(time).transpose()?,
+        review_at: review_after.as_deref().map(time).transpose()?,
         // Another one took its place: it stays readable, but the search does not show it.
-        expires_at: given(observation.superseded_by_sync_id).map(|_| updated_at),
+        expires_at: successor.map(|_| updated_at),
         source: Source { session: given(Some(observation.session_id)), ..Source::default() },
         author: AUTHOR.into(),
         created_at: updated_at,
     };
     Ok(MemoryRecord {
         id: id_of(&["memory", sync_id]),
-        project_id: (!is_personal).then_some(project),
-        scope: if is_personal { "global" } else { "project" }.into(),
+        project_id: (!is_global).then_some(project),
+        scope: if is_global { "global" } else { "project" }.into(),
         scope_key: None,
         created_at: time(&observation.created_at)?,
         forgotten_at: None,
@@ -209,6 +220,7 @@ mod tests {
             observation(1, json!({ "pinned": true, "topic_key": "a/b" })),
             observation(2, json!({ "scope": "personal", "superseded_by_sync_id": "obs-1" })),
             observation(3, json!({ "project": null })),
+            observation(7, json!({ "scope": "global" })),
             observation(4, json!({ "deleted_at": "2026-02-02 00:00:00" })),
             observation(5, json!({ "sync_id": "" })),
             observation(6, json!({ "updated_at": "yesterday" })),
@@ -217,13 +229,15 @@ mod tests {
         assert_eq!(read(&text, &HashMap::new()).unwrap().0, archive);
         let names: Vec<_> = archive.projects.iter().map(|project| project.name.as_str()).collect();
         assert_eq!(names, ["api", "web"]);
-        let [first, personal, by_session] = archive.memories.as_slice() else { panic!("{archive:?}") };
+        let [first, personal, by_session, global] = archive.memories.as_slice() else { panic!("{archive:?}") };
         assert_eq!((first.project_id, first.scope.as_str()), (Some(archive.projects[0].id), "project"));
         assert_eq!(first.created_at.to_rfc3339(), "2026-01-02T03:04:05+00:00");
         let revision = &first.revisions[0];
         assert_eq!((revision.kind.as_str(), revision.topic_key.as_deref()), ("decision", Some("a/b")));
         assert!(revision.pinned);
-        assert_eq!((personal.project_id, personal.scope.as_str()), (None, "global"));
+        for everywhere in [personal, global] {
+            assert_eq!((everywhere.project_id, everywhere.scope.as_str()), (None, "global"));
+        }
         assert_eq!(personal.revisions[0].expires_at, Some(personal.revisions[0].created_at));
         assert_eq!(by_session.project_id, Some(archive.projects[1].id));
         assert_eq!((left_out.deleted, left_out.prompts, left_out.sessions), (1, 2, 1));
@@ -234,6 +248,8 @@ mod tests {
         let edited = read(&edited, &HashMap::new()).unwrap().0;
         assert_eq!(edited.memories[0].id, first.id);
         assert_ne!(edited.memories[0].revisions[0].revision, revision.revision);
+        let unpinned = read(&export(&[observation(1, json!({ "topic_key": "a/b" }))]), &HashMap::new()).unwrap().0;
+        assert_ne!(unpinned.memories[0].revisions[0].revision, revision.revision);
     }
 
     #[test]

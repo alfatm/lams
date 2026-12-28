@@ -128,14 +128,22 @@ impl Store {
 
     async fn try_resolve(&self, place: &Place) -> Result<Project> {
         let mut tx = self.pool.begin().await?;
-        let project = self.project_of(&mut tx, place).await?;
+        let (project, bound) = self.project_of(&mut tx, place).await?;
         self.require(&mut tx, Area::Project(project.id), Level::Read).await?;
+        self.record_all(&mut tx, bound).await?;
         tx.commit().await?;
         Ok(project)
     }
 
+    async fn record_all(&self, tx: &mut PgTransaction<'_>, events: impl IntoIterator<Item = Event>) -> Result<()> {
+        for event in events {
+            record(tx, &self.caller, event).await?;
+        }
+        Ok(())
+    }
+
     /// Like [`resolve`], but its errors tell only about projects that the caller may read.
-    async fn project_of(&self, tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
+    async fn project_of(&self, tx: &mut PgTransaction<'_>, place: &Place) -> Result<(Project, Option<Event>)> {
         let project = resolve(tx, place).await;
         let told = match &project {
             Err(Error::ProjectAmbiguous { bound, other, .. }) => [Some(*bound), *other],
@@ -204,8 +212,7 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        let event = Event { subject: Some(format!("{kind} {key}")), project: Some(target.id), ..Event::new("bind") };
-        record(&mut tx, &self.caller, event).await?;
+        record(&mut tx, &self.caller, bound_event(kind, key, target.id)).await?;
         tx.commit().await?;
         Ok(target)
     }
@@ -227,9 +234,12 @@ impl Store {
         let saved = Saved { id: Uuid::now_v7(), revision: Uuid::now_v7() };
         let mut tx = self.pool.begin().await?;
         // In this transaction, so that the project cannot be bound elsewhere before the memory is in it.
-        let project = match scope {
-            Scope::Global => None,
-            Scope::Project | Scope::Branch(_) | Scope::Session(_) => Some(self.project_of(&mut tx, place).await?.id),
+        let (project, bound) = match scope {
+            Scope::Global => (None, None),
+            Scope::Project | Scope::Branch(_) | Scope::Session(_) => {
+                let (project, bound) = self.project_of(&mut tx, place).await?;
+                (Some(project.id), bound)
+            }
         };
         self.require(&mut tx, Area::of_memory(project), Level::Write).await?;
         let (scope, scope_key) = scope.columns();
@@ -237,7 +247,8 @@ impl Store {
         insert_memory(&mut tx, &home, Utc::now()).await?;
         let new = New { id: saved.revision, parents: &[], created_at: Utc::now(), meaning };
         let digest = insert_revision(&mut tx, new, &home, &draft).await?;
-        record(&mut tx, &self.caller, Event { digest: Some(digest), ..home.event("save", saved.revision) }).await?;
+        let saving = Event { digest: Some(digest), ..home.event("save", saved.revision) };
+        self.record_all(&mut tx, bound.into_iter().chain([saving])).await?;
         tx.commit().await?;
         Ok(saved)
     }
@@ -385,6 +396,10 @@ impl Store {
     }
 }
 
+fn bound_event(kind: &str, key: &str, project: Uuid) -> Event {
+    Event { subject: Some(format!("{kind} {key}")), project: Some(project), ..Event::new("bind") }
+}
+
 impl Home {
     fn event(&self, action: &'static str, revision: Uuid) -> Event {
         Event { project: self.project, memory: Some(self.memory), revision: Some(revision), ..Event::new(action) }
@@ -472,8 +487,9 @@ async fn erase(tx: &mut PgTransaction<'_>, memory: Uuid, at: DateTime<Utc>) -> R
     Ok(())
 }
 
-/// The binding stays as it is until the transaction ends.
-async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
+/// The binding stays as it is until the transaction ends. A project seen for the first time comes with the event for
+/// the log, which must be locked last.
+async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<(Project, Option<Event>)> {
     let by_remote = match &place.remote {
         Some(remote) => by_alias(tx, "remote", remote).await?,
         None => None,
@@ -501,17 +517,18 @@ async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
             if !known {
                 remember_checkout(tx, &place.path, remote).await?;
             }
-            Ok(project)
+            Ok((project, None))
         }
-        (_, _, Some(project)) | (None, Some(project), _) => Ok(project),
+        (_, _, Some(project)) | (None, Some(project), _) => Ok((project, None)),
         (Some(remote), None, None) => {
             let project = project::of_remote(remote);
             insert_project(tx, &project).await?;
-            insert_alias(tx, "remote", remote, project.id).await?;
+            let is_new = insert_alias(tx, "remote", remote, project.id).await?;
             // Another process may have bound the remote first: its answer stands.
             let project = by_alias(tx, "remote", remote).await?.unwrap_or(project);
             remember_checkout(tx, &place.path, remote).await?;
-            Ok(project)
+            let bound = is_new.then(|| bound_event("remote", remote, project.id));
+            Ok((project, bound))
         }
         (None, None, None) => {
             let former = by_former_remote(tx, place).await?.map(|project| project.id);

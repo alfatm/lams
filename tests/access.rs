@@ -116,6 +116,10 @@ async fn a_grant_on_the_global_memories_alone_finds_them_and_says_so() {
     let found = guest.search(&place, &query).await.unwrap();
     assert_eq!(found.results.iter().map(|hit| hit.title.as_str()).collect::<Vec<_>>(), ["Lantern for all"]);
     assert!(found.degraded.unwrap().contains("global memories only"));
+    let entries = owner.verify(None).await.unwrap().entries;
+    guest.search(&remote("host/acme/unseen"), &query).await.unwrap();
+    assert_eq!(owner.verify(None).await.unwrap().entries, entries);
+    assert_eq!(owner.export().await.unwrap().projects.len(), 1);
 }
 
 /// The save has passed the check of its rights and waits for something else.
@@ -222,7 +226,8 @@ async fn concurrent_changes_make_one_unbroken_chain() {
         writer.await.unwrap();
     }
     let verified = owner.verify(None).await.unwrap();
-    assert_eq!((verified.entries, verified.revisions), (48, 48));
+    // The project was seen for the first time once.
+    assert_eq!((verified.entries, verified.revisions), (49, 48));
 }
 
 struct Scene {

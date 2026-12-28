@@ -1,16 +1,18 @@
 //! Takes the memories out as an archive, and merges an archive into those that are here.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use chrono::{DateTime, SubsecRound, Utc};
+use chrono::{DateTime, Datelike, SubsecRound, Utc};
 use clap::ValueEnum;
 use futures_util::TryStreamExt;
 use serde::Serialize;
 use sqlx::PgTransaction;
 use uuid::Uuid;
 
-use super::audit::{Event, Stored, digest, record, select_stored};
-use super::{Home, New, Store, erase, insert_alias, insert_memory, insert_project, insert_revision, project_by_id};
+use super::audit::{Event, Stored, digest, select_stored};
+use super::{
+    Home, New, Store, bound_event, erase, insert_alias, insert_memory, insert_project, insert_revision, project_by_id,
+};
 use crate::archive::{Archive, MemoryRecord, ProjectRecord};
 use crate::memory::{Draft, Kind, Revision, Scope};
 use crate::project::Project;
@@ -122,7 +124,10 @@ impl Store {
         for project in &archive.projects {
             merge_project(&mut tx, project, &mut done, &mut events).await?;
         }
-        for memory in &archive.memories {
+        // Two imports lock the memories in the same order.
+        let mut memories: Vec<&MemoryRecord> = archive.memories.iter().collect();
+        memories.sort_by_key(|memory| memory.id);
+        for memory in memories {
             let merged = merge(&mut tx, memory, "import", Judge::Gate, &mut events).await?;
             match merged {
                 Merged::Added { is_new, revisions } => {
@@ -139,9 +144,7 @@ impl Store {
             tx.rollback().await?;
             return Ok(done);
         }
-        for event in events {
-            record(&mut tx, &self.caller, event).await?;
-        }
+        self.record_all(&mut tx, events).await?;
         tx.commit().await?;
         Ok(done)
     }
@@ -173,8 +176,7 @@ async fn merge_project(
     for remote in &record.remotes {
         let is_new = insert_alias(tx, "remote", remote, project.id).await?;
         if is_new {
-            let subject = Some(format!("remote {remote}"));
-            events.push(Event { subject, project: Some(project.id), ..Event::new("bind") });
+            events.push(bound_event("remote", remote, project.id));
         }
         let here = sqlx::query_scalar::<_, Uuid>("SELECT project_id FROM project_alias WHERE kind = $1 AND key = $2")
             .bind("remote")
@@ -215,8 +217,13 @@ pub(super) async fn merge(
             if is_new {
                 insert_memory(tx, &home(record), record.created_at).await?;
             }
+            // The log keeps the ids of the edits that are lost with it.
+            let previous = sqlx::query_scalar("SELECT revision_id FROM memory_head WHERE memory_id = $1")
+                .bind(record.id)
+                .fetch_all(&mut **tx)
+                .await?;
             erase(tx, record.id, record.forgotten_at.unwrap_or_else(Utc::now)).await?;
-            events.push(Event { action: "forget", ..about });
+            events.push(Event { action: "forget", previous, ..about });
             return Ok(Merged::Forgotten);
         }
         News::Revisions { is_new, revisions } => (is_new, revisions),
@@ -235,7 +242,7 @@ pub(super) async fn merge(
         (Ok(()), _) => {}
         (Err(error), Judge::Owner) => return Ok(refuse(error, about, events)),
         (Err(error), Judge::Gate) => {
-            let waits = super::quarantine::put(tx, record, &error).await?;
+            let waits = super::quarantine::put(tx, record, &revisions, &error).await?;
             return Ok(match waits {
                 super::quarantine::Put::Decided => Merged::Unchanged,
                 super::quarantine::Put::Waiting => Merged::Quarantined,
@@ -297,6 +304,14 @@ async fn news<'a>(tx: &mut PgTransaction<'_>, record: &'a MemoryRecord) -> Resul
     if let Err(error) = gate::check_scope(&scope) {
         return Ok(Err(error));
     }
+    let times = record.revisions.iter().flat_map(|revision| {
+        [Some(revision.created_at), revision.review_at, revision.expires_at].into_iter().flatten()
+    });
+    let mut times = times.chain([record.created_at]).chain(record.forgotten_at);
+    let storable = times.all(|time| (0..=9999).contains(&time.year()));
+    if !storable {
+        return refused("it has a time out of range");
+    }
     if let Some(project) = record.project_id {
         let present = project_by_id(tx, project).await?;
         if present.is_none() {
@@ -333,11 +348,20 @@ async fn news<'a>(tx: &mut PgTransaction<'_>, record: &'a MemoryRecord) -> Resul
     let home = home(record);
     let known: HashMap<Uuid, (Uuid, String)> =
         known.into_iter().map(|stored| (stored.id, (stored.salt, stored.digest()))).collect();
+    let links = sqlx::query_as::<_, (Uuid, Uuid)>(
+        "SELECT revision_id, parent_id FROM revision_parent WHERE revision_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await?;
     for revision in &record.revisions {
         let Some((salt, here)) = known.get(&revision.revision) else { continue };
         let draft = Draft::from(revision.clone()).rounded();
-        if digest(*salt, revision.revision, &home, &draft, revision.created_at.trunc_subsecs(6)) != *here {
-            return refused("a revision is here already with another content");
+        let there = digest(*salt, revision.revision, &home, &draft, revision.created_at.trunc_subsecs(6));
+        let parents: HashSet<Uuid> =
+            links.iter().filter(|link| link.0 == revision.revision).map(|link| link.1).collect();
+        if there != *here || parents != revision.parents.iter().copied().collect() {
+            return refused("a revision is here already with another content or history");
         }
     }
     let all_here: HashSet<Uuid> = sqlx::query_scalar("SELECT id FROM revision WHERE memory_id = $1")
@@ -346,27 +370,46 @@ async fn news<'a>(tx: &mut PgTransaction<'_>, record: &'a MemoryRecord) -> Resul
         .await?
         .into_iter()
         .collect();
-    let Some(revisions) = after_parents(&record.revisions, all_here) else {
+    let Some(revisions) = after_parents(&record.revisions, &all_here) else {
         return refused("its history has a gap, a loop or a repetition");
     };
     Ok(Ok(if revisions.is_empty() { News::None } else { News::Revisions { is_new, revisions } }))
 }
 
 /// The revisions that are not here, each after its parents. `None` when they do not make a history.
-fn after_parents(revisions: &[Revision], mut here: HashSet<Uuid>) -> Option<Vec<&Revision>> {
+fn after_parents<'a>(revisions: &'a [Revision], here: &HashSet<Uuid>) -> Option<Vec<&'a Revision>> {
     let is_set = |ids: &[Uuid]| ids.iter().collect::<HashSet<_>>().len() == ids.len();
     let ids: Vec<Uuid> = revisions.iter().map(|revision| revision.revision).collect();
     if !is_set(&ids) || !revisions.iter().all(|revision| is_set(&revision.parents)) {
         return None;
     }
-    let mut waiting: Vec<&Revision> = revisions.iter().filter(|revision| !here.contains(&revision.revision)).collect();
-    let mut ordered = Vec::new();
-    while let Some(next) = waiting.iter().position(|next| next.parents.iter().all(|parent| here.contains(parent))) {
-        let next = waiting.remove(next);
-        here.insert(next.revision);
-        ordered.push(next);
+    let new: Vec<&Revision> = revisions.iter().filter(|revision| !here.contains(&revision.revision)).collect();
+    // How many parents each still waits for, and who waits for whom.
+    let mut missing: HashMap<Uuid, usize> = HashMap::new();
+    let mut children: HashMap<Uuid, Vec<&Revision>> = HashMap::new();
+    let mut ready = VecDeque::new();
+    for revision in &new {
+        let absent: Vec<Uuid> = revision.parents.iter().copied().filter(|parent| !here.contains(parent)).collect();
+        if absent.is_empty() {
+            ready.push_back(*revision);
+        }
+        missing.insert(revision.revision, absent.len());
+        for parent in absent {
+            children.entry(parent).or_default().push(revision);
+        }
     }
-    waiting.is_empty().then_some(ordered)
+    let mut ordered = Vec::new();
+    while let Some(next) = ready.pop_front() {
+        ordered.push(next);
+        for child in children.remove(&next.revision).unwrap_or_default() {
+            let left = missing.entry(child.revision).or_default();
+            *left -= 1;
+            if *left == 0 {
+                ready.push_back(child);
+            }
+        }
+    }
+    (ordered.len() == new.len()).then_some(ordered)
 }
 
 #[cfg(test)]
@@ -392,7 +435,7 @@ mod tests {
 
     fn order(revisions: &[Revision], here: &[u128]) -> Option<Vec<u128>> {
         let here = here.iter().copied().map(Uuid::from_u128).collect();
-        Some(after_parents(revisions, here)?.iter().map(|revision| revision.revision.as_u128()).collect())
+        Some(after_parents(revisions, &here)?.iter().map(|revision| revision.revision.as_u128()).collect())
     }
 
     #[test]

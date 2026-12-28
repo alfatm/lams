@@ -6,7 +6,7 @@ use sqlx::PgTransaction;
 use uuid::Uuid;
 
 use super::Store;
-use super::audit::{Event, record as write_down};
+use super::audit::Event;
 use super::transfer::{Judge, Merged, merge};
 use crate::archive::MemoryRecord;
 use crate::memory::Revision;
@@ -44,9 +44,15 @@ pub(super) enum Put {
     Decided,
 }
 
-/// The same record gets the same place every time, made from its ids and not from its text.
-pub(super) async fn put(tx: &mut PgTransaction<'_>, record: &MemoryRecord, error: &Error) -> Result<Put> {
-    let mut revisions: Vec<Uuid> = record.revisions.iter().map(|revision| revision.revision).collect();
+/// `news` are the revisions that are not here. The same ones get the same place every time, whatever else has been
+/// written since, and it is made from their ids and not from their texts.
+pub(super) async fn put(
+    tx: &mut PgTransaction<'_>,
+    record: &MemoryRecord,
+    news: &[&Revision],
+    error: &Error,
+) -> Result<Put> {
+    let mut revisions: Vec<Uuid> = news.iter().map(|revision| revision.revision).collect();
     revisions.sort_unstable();
     let ids: Vec<u8> = revisions.iter().flat_map(|id| id.into_bytes()).collect();
     let id = Uuid::new_v5(&record.id, &ids);
@@ -126,9 +132,7 @@ impl Store {
             return Err(error);
         }
         settle(&mut tx, id).await?;
-        for event in events {
-            write_down(&mut tx, &self.caller, event).await?;
-        }
+        self.record_all(&mut tx, events).await?;
         tx.commit().await?;
         Ok(record.id)
     }
@@ -139,7 +143,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let memory = settle(&mut tx, id).await?;
         let event = Event { memory: Some(memory), ..Event::new("quarantine_drop") };
-        write_down(&mut tx, &self.caller, event).await?;
+        self.record_all(&mut tx, [event]).await?;
         tx.commit().await?;
         Ok(())
     }

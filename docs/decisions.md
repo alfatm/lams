@@ -100,7 +100,7 @@ what. The same merge will serve the synchronization.
 ## Forgetting wins over a concurrent edit
 
 When one host forgets a memory while another edits it, the memory is forgotten and the edit's text is erased; the edit's
-id is reported.
+id stays in the audit.
 
 - **Why:** people forget a memory to get rid of a secret. A kept edit would keep the secret.
 - **Cost:** a useful edit can be lost.

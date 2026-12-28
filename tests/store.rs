@@ -762,7 +762,8 @@ async fn the_command_line_answers_in_one_envelope() {
     let stale = run(&url, &["forget", id, "--expected-revision", id]);
     assert_eq!(stale["error"]["current_revisions"][0], revision);
     run(&url, &["forget", id, "--expected-revision", revision]);
-    assert_eq!(run(&url, &["audit", "verify", "--head", &head])["data"]["entries"], 2);
+    // The search has bound a repository that it saw for the first time.
+    assert_eq!(run(&url, &["audit", "verify", "--head", &head])["data"]["entries"], 3);
     assert_eq!(run(&url, &["audit", "log"])["data"]["entries"][0]["action"], "forget");
     let token = run(&url, &["principal", "add", "bot"])["data"]["token"].as_str().unwrap().to_owned();
     run(&url, &["principal", "grant", "bot", "--global", "--level", "read"]);

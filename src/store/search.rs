@@ -13,7 +13,7 @@ use super::Store;
 use super::audit::Event;
 use crate::access::{Area, Level};
 use crate::memory::{Kind, Scope};
-use crate::project::Place;
+use crate::project::{Place, Project};
 use crate::rank::{Lanes, Term, merge};
 use crate::{Error, Result, gate, model, words};
 
@@ -136,7 +136,7 @@ impl Store {
             Err(reason) => Err(reason.clone()),
         };
         let mut tx = self.pool.begin().await?;
-        let project = self.project_of(&mut tx, place).await?.id;
+        let (Project { id: project, .. }, bound) = self.project_of(&mut tx, place).await?;
         let global = self.is_allowed(&mut tx, Area::Global, Level::Read).await?;
         let own = self.is_allowed(&mut tx, Area::Project(project), Level::Read).await?;
         if !global {
@@ -173,8 +173,11 @@ impl Store {
         let merged = merge(&lanes, query.limit.min(LIMIT_MAX));
         let words: Vec<&str> = stems.iter().map(|(word, _)| word.as_str()).collect();
         let results = hits(&mut tx, &viewer, &merged.best, &words).await?;
-        // It may have created the project of the place.
-        tx.commit().await?;
+        // The place may be a new one. Whoever may not read its project leaves no trace of it.
+        if own {
+            self.record_all(&mut tx, bound).await?;
+            tx.commit().await?;
+        }
         Ok(Found { weak: merged.weak && !results.is_empty(), results, degraded })
     }
 

@@ -100,7 +100,7 @@ lams reindex                                  # gives the new memories their mea
 ```
 
 An import only adds: all of the file or, after an error, nothing. Repeating it changes nothing. The file holds the texts in
-plain form with their whole history, but no local paths, principals or audit. It is no backup of the database.
+plain form with their whole history, but no local paths, principals, audit or quarantine. It is no backup of the database.
 
 | In the answer | Means |
 |---|---|
@@ -124,7 +124,8 @@ lams quarantine drop <id>
 
 From Engram come the living observations with their last text; its export has no earlier ones. `--project` puts those of
 an Engram project into one of LAMS, the others become projects of their own. Prompts, relations and sessions stay behind
-and are counted in `left_out`. A superseded observation can be read, but the search does not show it.
+and are counted in `left_out`. Import once, when you move over: an observation saved again in Engram since then comes in
+as a `conflict`, because the export does not tell what it was made from. A superseded observation can be read, but the search does not show it.
 
 ### Access
 

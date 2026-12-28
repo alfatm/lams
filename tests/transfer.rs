@@ -207,6 +207,45 @@ async fn a_forgotten_memory_leaves_nothing_in_the_quarantine() {
     assert!(!everything(&options).await.contains("Занзибар"));
 }
 
+/// The dropped edit comes along in the history of a later one.
+#[tokio::test]
+async fn a_dropped_edit_is_not_asked_about_again() {
+    let ((_, there), (_, here)) = (database().await, database().await);
+    let saved = here.save(&nowhere(), &Scope::Global, &draft("Base")).await.unwrap();
+    let mut archive = here.export().await.unwrap();
+    let base = archive.memories[0].revisions[0].clone();
+    let (revision, parents) = (Uuid::new_v4(), vec![base.revision]);
+    archive.memories[0]
+        .revisions
+        .push(lams::memory::Revision { revision, parents, title: "Гонка".into(), ..base });
+    there.import(&archive, false).await.unwrap();
+    there.accept(there.quarantined().await.unwrap()[0].id, None).await.unwrap();
+    copy(&there, &here).await;
+    here.drop_held(here.quarantined().await.unwrap()[0].id).await.unwrap();
+    retitle(&here, saved.id, saved.revision, "Ours").await.unwrap();
+    copy(&here, &there).await;
+    let again = copy(&there, &here).await;
+    assert_eq!((again.unchanged, again.quarantined), (1, 0));
+    assert!(here.quarantined().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn two_imports_at_once_do_not_block_each_other() {
+    let (_, here) = database().await;
+    for n in 0..30 {
+        here.save(&nowhere(), &Scope::Global, &draft(&format!("N {n}"))).await.unwrap();
+    }
+    let mut forward = here.export().await.unwrap();
+    for memory in &mut forward.memories {
+        (memory.forgotten_at, memory.revisions) = (Some(memory.created_at), vec![]);
+    }
+    let mut backward = forward.clone();
+    backward.memories.reverse();
+    let (one, other) = tokio::join!(here.import(&forward, false), here.import(&backward, false));
+    assert_eq!(one.unwrap().forgotten + other.unwrap().forgotten, 30);
+    here.verify(None).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_record_that_does_not_fit_is_refused_and_the_others_come_in() {
     let (_, here) = database().await;
@@ -233,6 +272,9 @@ async fn a_record_that_does_not_fit_is_refused_and_the_others_come_in() {
         changed(|record| record.revisions.clear()),
         changed(|record| record.forgotten_at = Some(record.created_at)),
         changed(|record| record.revisions[0].kind = "order".into()),
+        changed(|record| record.revisions[0].parents = vec![Uuid::new_v4()]),
+        changed(|record| record.revisions[0].expires_at = "-9999-01-01T00:00:00Z".parse().ok()),
+        changed(|record| record.created_at = "+200000-01-01T00:00:00Z".parse().unwrap()),
         changed(|record| {
             record.revisions[0].revision = Uuid::new_v4();
             record.revisions[0].parents = vec![Uuid::new_v4()];
