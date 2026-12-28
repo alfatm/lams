@@ -37,25 +37,24 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     Global,
-    Project(Uuid),
-    Branch(Uuid, String),
-    Session(Uuid, String),
+    Project,
+    Branch(String),
+    Session(String),
 }
 
 impl Scope {
-    pub(crate) fn columns(&self) -> (&'static str, Option<Uuid>, Option<&str>) {
+    pub(crate) fn columns(&self) -> (&'static str, Option<&str>) {
         match self {
-            Self::Global => ("global", None, None),
-            Self::Project(project) => ("project", Some(*project), None),
-            Self::Branch(project, branch) => ("branch", Some(*project), Some(branch)),
-            Self::Session(project, session) => ("session", Some(*project), Some(session)),
+            Self::Global => ("global", None),
+            Self::Project => ("project", None),
+            Self::Branch(branch) => ("branch", Some(branch)),
+            Self::Session(session) => ("session", Some(session)),
         }
     }
 }
 
 /// Where the knowledge came from. Only what is known: nothing here is required.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Source {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -104,7 +103,8 @@ pub enum Clearable {
 }
 
 impl Changes {
-    /// The base with the changes on it. The source and the author are the new revision's own.
+    /// The base with the changes on it. The author and the source are the new revision's own, except that
+    /// the file and the symbol the knowledge is about stay until another is named.
     pub(crate) fn apply(self, base: Draft, source: Source, author: String) -> Draft {
         let keep = |field| !self.clear.contains(&field);
         Draft {
@@ -115,7 +115,11 @@ impl Changes {
             title: self.title.unwrap_or(base.title),
             content: self.content.unwrap_or(base.content),
             pinned: self.pinned.unwrap_or(base.pinned),
-            source,
+            source: Source {
+                file: source.file.or(base.source.file),
+                symbol: source.symbol.or(base.source.symbol),
+                ..source
+            },
             author,
         }
     }

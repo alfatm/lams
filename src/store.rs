@@ -3,6 +3,8 @@
 //! Statements stay short: pgrust refuses plans it cannot run, and which plan a statement gets changes with
 //! the data. Every statement here runs in `tests/store.rs` under each planner setting.
 
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
@@ -13,6 +15,9 @@ use uuid::Uuid;
 use crate::memory::{Changes, Draft, Memory, Revision, Saved, Scope, Source};
 use crate::project::{self, Place, Project};
 use crate::{Error, Result, gate};
+
+/// For a server that accepts the connection and then stays silent.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 static MIGRATOR: Migrator = sqlx::migrate!();
 
@@ -26,6 +31,8 @@ pub struct Store {
 pub enum Binding {
     Existing(Uuid),
     New(String),
+    /// The one its remote stands for on every host.
+    Remote,
 }
 
 impl Store {
@@ -45,7 +52,9 @@ impl Store {
     /// Creates the schema in a new, empty database.
     pub async fn init(options: &PgConnectOptions) -> Result<()> {
         let mut connection = connect(options).await?;
-        if !matches!(schema(&mut connection).await?, Schema::Absent) || !is_empty(&mut connection).await? {
+        let schema = schema(&mut connection).await?;
+        let empty = is_empty(&mut connection).await?;
+        if !matches!(schema, Schema::Absent) || !empty {
             return Err(Error::NotEmpty);
         }
         migrate(&mut connection).await
@@ -64,18 +73,7 @@ impl Store {
     /// The project of a place; one with a remote is created on first sight.
     pub async fn resolve(&self, place: &Place) -> Result<Project> {
         let mut tx = self.pool.begin().await?;
-        let project = if let Some(remote) = &place.remote {
-            let known = by_alias(&mut tx, "remote", remote).await?;
-            match known {
-                Some(project) => project,
-                None => adopt_remote(&mut tx, remote, &place.path).await?,
-            }
-        } else {
-            by_alias(&mut tx, "path", &place.path).await?.ok_or_else(|| Error::ProjectUnresolved {
-                path: place.path.clone(),
-                reason: "it has no `origin` remote that other hosts could reach".into(),
-            })?
-        };
+        let project = resolve(&mut tx, place).await?;
         tx.commit().await?;
         Ok(project)
     }
@@ -87,76 +85,95 @@ impl Store {
         };
         let mut tx = self.pool.begin().await?;
         let target = match binding {
-            Binding::Existing(id) => {
-                let found = sqlx::query_as::<_, (Uuid, String)>("SELECT id, name FROM project WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                let (id, name) = found.ok_or(Error::ProjectNotFound(id))?;
-                Project { id, name }
-            }
+            Binding::Existing(id) => project_by_id(&mut tx, id).await?.ok_or(Error::ProjectNotFound(id))?,
             Binding::New(name) => {
                 gate::check_name(&name)?;
                 let project = Project { id: Uuid::new_v4(), name };
                 insert_project(&mut tx, &project).await?;
                 project
             }
-        };
-        let bound = by_alias(&mut tx, kind, key).await?.filter(|bound| bound.id != target.id);
-        if let Some(bound) = bound {
-            let used = sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM memory WHERE project_id = $1)")
-                .bind(bound.id)
-                .fetch_one(&mut *tx)
-                .await?;
-            if used {
-                return Err(Error::ProjectBound { key: key.clone(), project: bound.id });
+            Binding::Remote => {
+                let remote = place.remote.as_deref();
+                let remote = remote.ok_or_else(|| {
+                    Error::invalid("remote", "there is no `origin` that means the same repository on every host")
+                })?;
+                let project = project::of_remote(remote);
+                insert_project(&mut tx, &project).await?;
+                project
             }
-        }
-        sqlx::query(
-            "INSERT INTO project_alias (kind, key, project_id) VALUES ($1, $2, $3) \
-             ON CONFLICT (kind, key) DO UPDATE SET project_id = excluded.project_id",
+        };
+        insert_alias(&mut tx, kind, key, target.id).await?;
+        // Waits for the saves that are using the binding, then sees what they saved.
+        let bound = sqlx::query_scalar::<_, Uuid>(
+            "SELECT project_id FROM project_alias WHERE kind = $1 AND key = $2 FOR UPDATE",
         )
         .bind(kind)
         .bind(key)
-        .bind(target.id)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
+        if bound != target.id {
+            let used = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM memory WHERE project_id = $1 AND forgotten_at IS NULL)",
+            )
+            .bind(bound)
+            .fetch_one(&mut *tx)
+            .await?;
+            if used {
+                return Err(Error::ProjectBound { key: key.clone(), project: bound });
+            }
+            sqlx::query("UPDATE project_alias SET project_id = $3 WHERE kind = $1 AND key = $2")
+                .bind(kind)
+                .bind(key)
+                .bind(target.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if place.remote.is_some() {
+            // The remote decides from now on. The project the path led to keeps its memories and its id.
+            sqlx::query("DELETE FROM project_alias WHERE kind = 'path' AND key = $1")
+                .bind(&place.path)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(target)
     }
 
-    pub async fn save(&self, scope: &Scope, draft: &Draft) -> Result<Saved> {
+    /// Saves for the project of the place; a global memory belongs to none.
+    pub async fn save(&self, place: &Place, scope: &Scope, draft: &Draft) -> Result<Saved> {
         gate::check_scope(scope)?;
         gate::check(draft)?;
         let saved = Saved { id: Uuid::now_v7(), revision: Uuid::now_v7() };
-        let (scope, project, scope_key) = scope.columns();
         let mut tx = self.pool.begin().await?;
+        // In this transaction, so that the project cannot be bound elsewhere before the memory is in it.
+        let project = match scope {
+            Scope::Global => None,
+            Scope::Project | Scope::Branch(_) | Scope::Session(_) => Some(resolve(&mut tx, place).await?.id),
+        };
+        let (scope, scope_key) = scope.columns();
         sqlx::query("INSERT INTO memory (id, project_id, scope, scope_key) VALUES ($1, $2, $3, $4)")
             .bind(saved.id)
             .bind(project)
             .bind(scope)
             .bind(scope_key)
             .execute(&mut *tx)
-            .await
-            .map_err(|error| match (project, &error) {
-                (Some(id), sqlx::Error::Database(cause)) if cause.is_foreign_key_violation() => {
-                    Error::ProjectNotFound(id)
-                }
-                _ => error.into(),
-            })?;
+            .await?;
         insert_revision(&mut tx, saved, draft).await?;
         tx.commit().await?;
         Ok(saved)
     }
 
     pub async fn get(&self, id: Uuid) -> Result<Memory> {
-        let row = sqlx::query_as::<_, (Option<Uuid>, String, Option<String>)>(
-            "SELECT project_id, scope, scope_key FROM memory WHERE id = $1",
+        let row = sqlx::query_as::<_, (Option<Uuid>, String, Option<String>, bool)>(
+            "SELECT project_id, scope, scope_key, forgotten_at IS NOT NULL FROM memory WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-        let (project_id, scope, scope_key) = row.ok_or(Error::NotFound(id))?;
+        let (project_id, scope, scope_key, forgotten) = row.ok_or(Error::NotFound(id))?;
+        if forgotten {
+            return Err(Error::Forgotten(id));
+        }
         let rows = sqlx::query_as::<_, RevisionRow>(
             "SELECT r.id, ARRAY(SELECT p.parent_id FROM revision_parent p WHERE p.revision_id = r.id \
              ORDER BY p.parent_id) AS parents, r.type AS kind, r.title, r.content, r.topic_key, r.pinned, \
@@ -166,7 +183,7 @@ impl Store {
         .bind(id)
         .fetch_all(&self.pool)
         .await?;
-        // A living memory always has a current revision.
+        // A memory is stored together with its first revision, so it was forgotten since the statement above.
         if rows.is_empty() {
             return Err(Error::Forgotten(id));
         }
@@ -194,8 +211,9 @@ impl Store {
         .await?;
         let base = Draft::from(base);
         let draft = changes.apply(base.clone(), source, author);
-        let same = Draft { source: base.source.clone(), author: base.author.clone(), ..draft.clone() };
-        if same == base {
+        let written_by = |draft: &Draft| Draft { source: Source::default(), author: String::new(), ..draft.clone() };
+        let about = |draft: &Draft| (draft.source.file.clone(), draft.source.symbol.clone());
+        if written_by(&draft) == written_by(&base) && about(&draft) == about(&base) {
             return Err(Error::invalid("changes", "they leave the memory as it is"));
         }
         gate::check(&draft)?;
@@ -277,16 +295,53 @@ async fn insert_revision(tx: &mut PgTransaction<'_>, saved: Saved, draft: &Draft
     Ok(())
 }
 
+/// The binding stays as it is until the transaction ends.
+async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
+    let by_remote = match &place.remote {
+        Some(remote) => by_alias(tx, "remote", remote).await?,
+        None => None,
+    };
+    let by_path = by_alias(tx, "path", &place.path).await?;
+    match (&place.remote, by_remote, by_path) {
+        // Either the repository got a remote or another one took its place: only the user knows.
+        (Some(remote), by_remote, Some(bound)) if by_remote.as_ref() != Some(&bound) => {
+            let instead = by_remote.map_or("--remote".into(), |project| format!("--project {}", project.id));
+            Err(Error::ProjectAmbiguous { path: place.path.clone(), bound: bound.id, remote: remote.clone(), instead })
+        }
+        (_, Some(project), _) | (_, None, Some(project)) => Ok(project),
+        (Some(remote), None, None) => {
+            let project = project::of_remote(remote);
+            insert_project(tx, &project).await?;
+            insert_alias(tx, "remote", remote, project.id).await?;
+            // Another process may have bound the remote first: its answer stands.
+            Ok(by_alias(tx, "remote", remote).await?.unwrap_or(project))
+        }
+        (None, None, None) => Err(Error::ProjectUnresolved {
+            path: place.path.clone(),
+            reason: "it has no `origin` remote that means the same repository on every host".into(),
+        }),
+    }
+}
+
 async fn by_alias(tx: &mut PgTransaction<'_>, kind: &str, key: &str) -> Result<Option<Project>> {
-    let row = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT p.id, p.name FROM project_alias a JOIN project p ON p.id = a.project_id \
-         WHERE a.kind = $1 AND a.key = $2",
-    )
-    .bind(kind)
-    .bind(key)
-    .fetch_optional(&mut **tx)
-    .await?;
-    Ok(row.map(|(id, name)| Project { id, name }))
+    let id =
+        sqlx::query_scalar::<_, Uuid>("SELECT project_id FROM project_alias WHERE kind = $1 AND key = $2 FOR SHARE")
+            .bind(kind)
+            .bind(key)
+            .fetch_optional(&mut **tx)
+            .await?;
+    match id {
+        Some(id) => project_by_id(tx, id).await,
+        None => Ok(None),
+    }
+}
+
+async fn project_by_id(tx: &mut PgTransaction<'_>, id: Uuid) -> Result<Option<Project>> {
+    let name = sqlx::query_scalar::<_, String>("SELECT name FROM project WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(name.map(|name| Project { id, name }))
 }
 
 async fn insert_project(tx: &mut PgTransaction<'_>, project: &Project) -> Result<()> {
@@ -298,30 +353,25 @@ async fn insert_project(tx: &mut PgTransaction<'_>, project: &Project) -> Result
     Ok(())
 }
 
-/// A remote seen for the first time. A repository bound by its path before it had a remote keeps its project.
-async fn adopt_remote(tx: &mut PgTransaction<'_>, remote: &str, path: &str) -> Result<Project> {
-    let bound = by_alias(tx, "path", path).await?;
-    let project = match bound {
-        Some(project) => project,
-        None => {
-            let project = project::of_remote(remote);
-            insert_project(tx, &project).await?;
-            project
-        }
-    };
-    sqlx::query("INSERT INTO project_alias (kind, key, project_id) VALUES ('remote', $1, $2) ON CONFLICT DO NOTHING")
-        .bind(remote)
-        .bind(project.id)
+async fn insert_alias(tx: &mut PgTransaction<'_>, kind: &str, key: &str, project: Uuid) -> Result<()> {
+    sqlx::query("INSERT INTO project_alias (kind, key, project_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
+        .bind(kind)
+        .bind(key)
+        .bind(project)
         .execute(&mut **tx)
         .await?;
-    // Another process may have recorded the remote first: its answer stands.
-    Ok(by_alias(tx, "remote", remote).await?.unwrap_or(project))
+    Ok(())
 }
 
 async fn connect(options: &PgConnectOptions) -> Result<PgConnection> {
-    let mut connection =
-        PgConnection::connect_with(options).await.map_err(|error| Error::DatabaseUnavailable(error.to_string()))?;
-    let version = sqlx::query_scalar::<_, String>("SELECT version()").fetch_one(&mut connection).await?;
+    let answer = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let mut connection = PgConnection::connect_with(options).await?;
+        let version = sqlx::query_scalar::<_, String>("SELECT version()").fetch_one(&mut connection).await?;
+        Ok::<_, sqlx::Error>((connection, version))
+    })
+    .await
+    .map_err(|_| Error::DatabaseUnavailable(format!("no answer in {} seconds", CONNECT_TIMEOUT.as_secs())))?;
+    let (connection, version) = answer.map_err(|error| Error::DatabaseUnavailable(error.to_string()))?;
     if !version.contains("pgrust") {
         return Err(Error::WrongServer(version));
     }
@@ -362,7 +412,8 @@ async fn schema(connection: &mut PgConnection) -> Result<Schema> {
 
 async fn is_empty(connection: &mut PgConnection) -> Result<bool> {
     let occupied = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema'))",
+        "SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname NOT IN ('pg_catalog', 'pg_toast', 'information_schema'))",
     )
     .fetch_one(connection)
     .await?;

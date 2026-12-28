@@ -1,7 +1,10 @@
 //! Which project a directory belongs to, told the same way on every host.
 
+use std::net::IpAddr;
 use std::path::Path;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::Serialize;
 use tokio::process::Command;
 use uuid::Uuid;
@@ -45,43 +48,82 @@ impl Place {
     }
 }
 
-/// What Git answered, or `None` when it answered with a failure.
+/// What Git answered, or `None` when there is nothing to answer. Any other failure is an error: a repository
+/// that Git refuses to read must not pass for a directory without one.
 async fn git(dir: &Path, args: &[&str]) -> Result<Option<String>> {
+    static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S+://\S+").expect("a valid pattern"));
+    let failed = |reason: String| Error::ProjectUnresolved { path: dir.display().to_string(), reason };
     let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args);
+    command.arg("-C").arg(dir).args(args).env("LC_ALL", "C");
     // Inside a Git hook these name the hook's repository, not the one of `dir`.
     for inherited in ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"] {
         command.env_remove(inherited);
     }
-    let output = command.output().await.map_err(|error| Error::ProjectUnresolved {
-        path: dir.display().to_string(),
-        reason: format!("git did not run: {error}"),
-    })?;
-    if !output.status.success() {
+    let output = command.output().await.map_err(|error| failed(format!("git did not run: {error}")))?;
+    if output.status.success() {
+        let answer = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return Ok(Some(answer).filter(|answer| !answer.is_empty()));
+    }
+    let reason = String::from_utf8_lossy(&output.stderr);
+    let reason = reason.trim();
+    // A broken worktree also says "not a git repository", followed by the path it misses.
+    if reason.is_empty() || reason.contains("not a git repository (or any") || reason.contains("No such remote") {
         return Ok(None);
     }
-    let answer = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    Ok(Some(answer).filter(|answer| !answer.is_empty()))
+    // A remote's URL may hold a token.
+    Err(failed(format!("git refused it: {}", URL.replace_all(reason, "<url>"))))
 }
 
-/// `host/owner/name`, lowercased, without scheme, user, port and `.git`. `None` for a remote that
-/// names a place on this host: such a path means another repository elsewhere.
+/// `host/owner/name`, lowercased, without scheme, port and `.git`. `None` for an address that means another
+/// repository on another host.
 pub fn remote_key(url: &str) -> Option<String> {
     let url = url.trim();
-    let (authority, path) = match url.split_once("://") {
+    let (authority, path, home) = match url.split_once("://") {
         Some(("file", _)) => return None,
-        Some((_, rest)) => rest.split_once('/')?,
-        // The scp form, `user@host:path`. A slash before the colon makes it a local path.
-        None => url.split_once(':').filter(|(host, _)| !host.contains('/'))?,
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/')?;
+            // Only SSH logs in to a home; in another URL the user part may be a token.
+            (authority, path, scheme.ends_with("ssh") && path.starts_with("~/"))
+        }
+        None => scp_form(url)?,
     };
-    let host = authority.rsplit('@').next()?;
-    let host = host.split(':').next()?;
+    let (user, host) = match authority.rsplit_once('@') {
+        Some((user, host)) => (user.split(':').next().unwrap_or(user), host),
+        None => ("", authority),
+    };
+    let host = match host.strip_prefix('[') {
+        Some(address) => address.split(']').next()?,
+        None => host.split(':').next()?,
+    };
+    let path = if home { path.strip_prefix("~/").unwrap_or(path) } else { path };
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
-    if host.is_empty() || path.is_empty() {
+    if host.is_empty() || path.is_empty() || is_loopback(host) {
         return None;
     }
-    Some(format!("{host}/{path}").to_lowercase())
+    // `alice@host:api` is in Alice's home, so it is not `bob@host:api`. On a forge everybody is `git`.
+    let owner = match (home, user) {
+        (false, _) | (true, "git") => String::new(),
+        // Whoever is logged in here, and that differs between hosts.
+        (true, "") => return None,
+        (true, user) => format!("{user}@"),
+    };
+    Some(format!("{owner}{host}/{path}").to_lowercase())
+}
+
+/// `[user@]host:path`, and whether the path starts in the user's home.
+fn scp_form(url: &str) -> Option<(&str, &str, bool)> {
+    // The colons of an address in brackets do not end it.
+    let after_address = url.find(']').unwrap_or(0);
+    let colon = after_address + url[after_address..].find(':')?;
+    let (authority, path) = (&url[..colon], &url[colon + 1..]);
+    // `./a:b` is a local path, `C:/api` a Windows one.
+    let local = authority.contains('/') || authority.len() < 2;
+    (!local).then_some((authority, path, !path.starts_with('/')))
+}
+
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
 }
 
 /// The project a remote stands for. Computed, not drawn, so hosts that never met agree on it.
@@ -98,7 +140,7 @@ mod tests {
     fn spellings_of_one_remote_give_one_key() {
         for url in [
             "git@github.com:Acme/Api.git",
-            "github.com:acme/api",
+            "git@github.com:/acme/api",
             "ssh://git@github.com/acme/api.git",
             "ssh://git@github.com:2222/acme/api",
             "https://github.com/acme/api",
@@ -114,12 +156,30 @@ mod tests {
         assert_eq!(remote_key("git@gitlab.com:acme/api.git").as_deref(), Some("gitlab.com/acme/api"));
         assert_eq!(remote_key("git@github.com:other/api.git").as_deref(), Some("github.com/other/api"));
         assert_eq!(remote_key("https://gitlab.com/group/sub/api").as_deref(), Some("gitlab.com/group/sub/api"));
+        assert_eq!(remote_key("ssh://git@[2001:db8::1]:22/acme/api").as_deref(), Some("2001:db8::1/acme/api"));
+        assert_eq!(remote_key("git@[2001:db8::1]:acme/api").as_deref(), Some("2001:db8::1/acme/api"));
+        assert_eq!(remote_key("alice@srv:api.git").as_deref(), Some("alice@srv/api"));
+        assert_eq!(remote_key("ssh://bob@srv/~/api.git").as_deref(), Some("bob@srv/api"));
+        assert_eq!(remote_key("https://token@srv/~/api").as_deref(), Some("srv/~/api"));
+        assert_eq!(remote_key("alice@srv:/git/api").as_deref(), Some("srv/git/api"));
         assert_ne!(of_remote("github.com/acme/api").id, of_remote("github.com/other/api").id);
     }
 
     #[test]
-    fn a_remote_on_this_host_is_no_identity() {
-        for url in ["/srv/git/api.git", "../api", "./a:b/api", "file:///srv/git/api.git", "https://github.com/", ""] {
+    fn a_remote_that_differs_between_hosts_is_no_identity() {
+        for url in [
+            "/srv/git/api.git",
+            "../api",
+            "./a:b/api",
+            "C:/repos/api",
+            "srv:api.git",
+            "file:///srv/git/api.git",
+            "ssh://git@localhost:2222/acme/api.git",
+            "http://127.0.0.1:3000/acme/api",
+            "git@[::1]:acme/api",
+            "https://github.com/",
+            "",
+        ] {
             assert_eq!(remote_key(url), None, "{url}");
         }
     }

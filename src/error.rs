@@ -18,13 +18,19 @@ pub enum Error {
     #[error(
         "the {field} is mostly non-English. Memory is searched by words in English, so this record would not be found \
          and would be saved again as a duplicate. Translate it and retry; keep quoted errors, identifiers and UI \
-         strings as they are, in quotes or backticks. Nothing was saved"
+         strings as they are, in double quotes or backticks. Nothing was saved"
     )]
     NotEnglish { field: &'static str },
     #[error("invalid {field}: {reason}")]
     Invalid { field: &'static str, reason: String },
     #[error("cannot tell which project {path} belongs to: {reason}. Bind it with `lams project bind`")]
     ProjectUnresolved { path: String, reason: String },
+    #[error(
+        "{path} was bound by hand to the project {bound}, but its remote {remote} leads elsewhere. If it is still that \
+         project, run `lams project bind --project {bound}`; if another repository took its place, run `lams project \
+         bind {instead}`. The memories of the project left behind stay in it"
+    )]
+    ProjectAmbiguous { path: String, bound: Uuid, remote: String, instead: String },
     #[error("no project has the id {0}")]
     ProjectNotFound(Uuid),
     #[error("{key} already leads to the project {project}, which holds memories; binding it elsewhere would hide them")]
@@ -57,6 +63,7 @@ impl Error {
             Self::NotEnglish { .. } => "not_english",
             Self::Invalid { .. } => "invalid",
             Self::ProjectUnresolved { .. } => "project_unresolved",
+            Self::ProjectAmbiguous { .. } => "project_ambiguous",
             Self::ProjectNotFound(_) => "project_not_found",
             Self::ProjectBound { .. } => "project_bound",
             Self::DatabaseUnavailable(_) => "database_unavailable",

@@ -31,11 +31,11 @@ lams forget <id> --expected-revision <revision>
 ```
 
 Every answer is one JSON object, `{"ok": true, "data": …}` or `{"ok": false, "error": {"code", "message", …}}`, and the
-exit code is 1 on an error.
+exit code is 1 on an error. Only `--help` and `--version` print plain text.
 
 | Rule | Value |
 |---|---|
-| Language | English; other languages only inside quotes or backticks |
+| Language | English; other languages only inside double quotes or backticks |
 | Title | one line, up to 200 characters |
 | Content | up to 32 KiB |
 | Other fields | up to 512 bytes |
@@ -48,13 +48,22 @@ the space, and in the write-ahead log and in backups made earlier.
 ### Projects
 
 A project is the `origin` remote of the repository, however it is spelled, so clones and worktrees share it on every
-host. A repository without such a remote, or a fork that belongs to its upstream, is bound by hand:
+host. Bind by hand:
+
+- a repository without a remote, or with one that other hosts read differently (a local path, `localhost`,
+  `host:path` without a user);
+- a fork that belongs to its upstream;
+- a clone whose remote goes through an alias from `~/.ssh/config`: LAMS sees the alias, not the real host.
 
 ```sh
 lams project show
 lams project bind --new "My project"
 lams project bind --project <id>
+lams project bind --remote      # back to the project of its own remote
 ```
+
+When a repository bound by hand gets a remote, LAMS answers `project_ambiguous` until you bind it again: the same
+directory may hold another repository by now.
 
 ## Development
 

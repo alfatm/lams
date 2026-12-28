@@ -47,7 +47,7 @@ pub fn check(draft: &Draft) -> Result<()> {
 }
 
 pub fn check_scope(scope: &Scope) -> Result<()> {
-    if let Scope::Branch(_, key) | Scope::Session(_, key) = scope {
+    if let Scope::Branch(key) | Scope::Session(key) = scope {
         required("scope_key", key)?;
         short("scope_key", key)?;
     }

@@ -48,6 +48,14 @@ fn draft(title: &str) -> Draft {
     }
 }
 
+fn remote(key: &str) -> Place {
+    Place { remote: Some(key.into()), path: "/x".into(), branch: None, commit: None }
+}
+
+fn nowhere() -> Place {
+    Place { remote: None, path: "/nowhere".into(), branch: None, commit: None }
+}
+
 async fn retitle(store: &Store, id: Uuid, expected: Uuid, title: &str) -> Result<lams::memory::Saved> {
     let changes = Changes { title: Some(title.into()), ..Changes::default() };
     store.revise(id, expected, changes, Source::default(), "bob".into()).await
@@ -69,11 +77,19 @@ fn repository(dir: &Path, remote: Option<&str>) {
 }
 
 async fn whole_life(store: &Store) {
-    let place = |remote: &str| Place { remote: Some(remote.into()), path: "/x".into(), branch: None, commit: None };
-    let project = store.resolve(&place("host/acme/api")).await.unwrap();
-    assert_eq!(store.resolve(&place("host/acme/api")).await.unwrap(), project);
+    // Names of its own: it runs many times in one database.
+    let run = Uuid::new_v4();
+    let by_hand = Place { remote: None, path: format!("/{run}"), branch: None, commit: None };
+    let local = store.bind(&by_hand, Binding::New("Local".into())).await.unwrap();
+    assert_eq!(store.resolve(&by_hand).await.unwrap(), local);
+    let moved = store.bind(&by_hand, Binding::New("Moved".into())).await.unwrap();
+    assert_eq!(store.resolve(&by_hand).await.unwrap(), moved);
+    let cloned = Place { remote: Some(format!("host/acme/{run}")), ..by_hand };
+    assert_eq!(store.resolve(&cloned).await.unwrap_err().code(), "project_ambiguous");
+    let project = store.bind(&cloned, Binding::Remote).await.unwrap();
+    assert_eq!(store.resolve(&cloned).await.unwrap(), project);
 
-    let first = store.save(&Scope::Branch(project.id, "main".into()), &draft("One")).await.unwrap();
+    let first = store.save(&cloned, &Scope::Branch("main".into()), &draft("One")).await.unwrap();
     let read = store.get(first.id).await.unwrap();
     assert_eq!(
         (read.project_id, read.scope.as_str(), read.scope_key.as_deref()),
@@ -93,6 +109,7 @@ async fn whole_life(store: &Store) {
     assert_eq!(revised.parents, [first.revision]);
     assert_eq!((&revised.content, &revised.topic_key), (&saved.content, &saved.topic_key));
     assert_eq!(revised.expires_at, None);
+    assert_eq!(revised.source.file.as_deref(), Some("src/auth.rs"));
 
     let stale = retitle(store, first.id, first.revision, "Three").await.unwrap_err();
     assert!(matches!(stale, Error::RevisionConflict { current, .. } if current == [second.revision]));
@@ -107,9 +124,9 @@ async fn whole_life(store: &Store) {
 async fn every_statement_runs_under_every_plan() {
     let (options, store) = database().await;
     let place = Place { remote: None, path: "/seed".into(), branch: None, commit: None };
-    let project = store.bind(&place, Binding::New("seed".into())).await.unwrap();
+    store.bind(&place, Binding::New("seed".into())).await.unwrap();
     for n in 0..200 {
-        let saved = store.save(&Scope::Project(project.id), &draft(&format!("Seed {n}"))).await.unwrap();
+        let saved = store.save(&place, &Scope::Project, &draft(&format!("Seed {n}"))).await.unwrap();
         if n % 3 == 0 {
             retitle(&store, saved.id, saved.revision, "Seed again").await.unwrap();
         }
@@ -144,7 +161,7 @@ async fn every_statement_runs_under_every_plan() {
 #[tokio::test]
 async fn of_concurrent_revisions_one_wins() {
     let (_, store) = database().await;
-    let saved = store.save(&Scope::Global, &draft("Start")).await.unwrap();
+    let saved = store.save(&nowhere(), &Scope::Global, &draft("Start")).await.unwrap();
     let writers = (0..16).map(|n| {
         let store = store.clone();
         tokio::spawn(async move { retitle(&store, saved.id, saved.revision, &format!("Writer {n}")).await })
@@ -164,9 +181,9 @@ async fn of_concurrent_revisions_one_wins() {
 #[tokio::test]
 async fn forget_erases_the_text_of_every_revision_and_leaves_a_tombstone() {
     let (options, store) = database().await;
-    let saved = store.save(&Scope::Global, &draft("Secret plan")).await.unwrap();
+    let saved = store.save(&nowhere(), &Scope::Global, &draft("Secret plan")).await.unwrap();
     let revised = retitle(&store, saved.id, saved.revision, "Better plan").await.unwrap();
-    let other = store.save(&Scope::Global, &draft("Other")).await.unwrap();
+    let other = store.save(&nowhere(), &Scope::Global, &draft("Other")).await.unwrap();
     store.forget(saved.id, revised.revision).await.unwrap();
 
     let mut connection = sql(&options).await;
@@ -187,7 +204,7 @@ async fn forget_erases_the_text_of_every_revision_and_leaves_a_tombstone() {
 #[tokio::test]
 async fn two_current_revisions_are_shown_as_a_conflict_and_block_a_blind_change() {
     let (options, store) = database().await;
-    let saved = store.save(&Scope::Global, &draft("Here")).await.unwrap();
+    let saved = store.save(&nowhere(), &Scope::Global, &draft("Here")).await.unwrap();
     // What a synchronization will do: a revision written apart from the current one.
     let apart = Uuid::now_v7();
     let mut connection = sql(&options).await;
@@ -218,12 +235,12 @@ async fn two_current_revisions_are_shown_as_a_conflict_and_block_a_blind_change(
 #[tokio::test]
 async fn a_refused_write_leaves_nothing() {
     let (options, store) = database().await;
-    let saved = store.save(&Scope::Global, &draft("Start")).await.unwrap();
-    assert_eq!(store.save(&Scope::Global, &draft("Гонка токена")).await.unwrap_err().code(), "not_english");
+    let saved = store.save(&nowhere(), &Scope::Global, &draft("Start")).await.unwrap();
+    assert_eq!(store.save(&nowhere(), &Scope::Global, &draft("Гонка токена")).await.unwrap_err().code(), "not_english");
     assert_eq!(retitle(&store, saved.id, saved.revision, "Гонка").await.unwrap_err().code(), "not_english");
     assert_eq!(retitle(&store, saved.id, saved.revision, "Start").await.unwrap_err().code(), "invalid");
-    let nowhere = Scope::Project(Uuid::new_v4());
-    assert_eq!(store.save(&nowhere, &draft("Lost")).await.unwrap_err().code(), "project_not_found");
+    let lost = store.save(&nowhere(), &Scope::Project, &draft("Lost")).await.unwrap_err();
+    assert_eq!(lost.code(), "project_unresolved");
     let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM memory), (SELECT count(*) FROM revision)")
         .fetch_one(&mut sql(&options).await)
         .await
@@ -265,8 +282,16 @@ async fn a_repository_without_a_remote_is_bound_by_hand_and_keeps_its_project() 
     let project = store.bind(&place, Binding::New("Local api".into())).await.unwrap();
     assert_eq!(store.resolve(&place).await.unwrap(), project);
 
+    store.save(&place, &Scope::Project, &draft("Kept")).await.unwrap();
+
+    // The repository got a remote, or another one took its place: LAMS does not guess.
     git(&local, &["remote", "add", "origin", "git@github.com:acme/api.git"]);
-    assert_eq!(store.resolve(&Place::of(&local).await.unwrap()).await.unwrap(), project);
+    let place = Place::of(&local).await.unwrap();
+    let refused = store.save(&place, &Scope::Project, &draft("Where")).await.unwrap_err();
+    assert!(matches!(&refused, Error::ProjectAmbiguous { bound, instead, .. }
+        if *bound == project.id && instead == "--remote"));
+    assert_eq!(store.bind(&place, Binding::Existing(project.id)).await.unwrap(), project);
+    assert_eq!(store.resolve(&place).await.unwrap(), project);
     // Another clone of the new remote joins it.
     let clone = root.path().join("clone");
     repository(&clone, Some("https://github.com/acme/api.git"));
@@ -274,20 +299,114 @@ async fn a_repository_without_a_remote_is_bound_by_hand_and_keeps_its_project() 
 }
 
 #[tokio::test]
+async fn a_path_bound_by_hand_does_not_slip_into_the_project_of_a_known_remote() {
+    let (_, store) = database().await;
+    let known = store.resolve(&remote("host/acme/api")).await.unwrap();
+    let by_hand = Place { remote: None, ..remote("") };
+    let local = store.bind(&by_hand, Binding::New("Local".into())).await.unwrap();
+    store.save(&by_hand, &Scope::Project, &draft("Hidden?")).await.unwrap();
+    let refused = store.resolve(&remote("host/acme/api")).await.unwrap_err();
+    assert!(matches!(&refused, Error::ProjectAmbiguous { bound, instead, .. }
+        if *bound == local.id && *instead == format!("--project {}", known.id)));
+    store.bind(&remote("host/acme/api"), Binding::Existing(known.id)).await.unwrap();
+    assert_eq!(store.resolve(&remote("host/acme/api")).await.unwrap(), known);
+}
+
+/// A save that found its project just before the binding moved would leave its memory out of sight.
+#[tokio::test]
+async fn a_memory_saved_during_a_rebinding_stays_in_sight() {
+    let (_, store) = database().await;
+    let (mut moved, mut refused) = (0, 0);
+    for n in 0..60 {
+        let place = remote(&format!("host/acme/{n}"));
+        store.resolve(&place).await.unwrap();
+        let here = draft("Here");
+        let (saved, bound) = tokio::join!(
+            store.save(&place, &Scope::Project, &here),
+            store.bind(&place, Binding::New("Elsewhere".into())),
+        );
+        match bound {
+            Ok(_) => moved += 1,
+            Err(error) => {
+                assert_eq!(error.code(), "project_bound");
+                refused += 1;
+            }
+        }
+        let memory = store.get(saved.unwrap().id).await.unwrap();
+        assert_eq!(memory.project_id, Some(store.resolve(&place).await.unwrap().id));
+    }
+    println!("moved {moved}, refused {refused}");
+}
+
+#[tokio::test]
+async fn a_repository_that_git_refuses_to_read_is_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    assert_eq!(Place::of(root.path()).await.unwrap().remote, None);
+
+    let broken = root.path().join("broken");
+    repository(&broken, Some("git@github.com:acme/api.git"));
+    std::fs::write(broken.join(".git/config"), "[core\n").unwrap();
+    assert_eq!(Place::of(&broken).await.unwrap_err().code(), "project_unresolved");
+
+    let orphan = root.path().join("orphan");
+    std::fs::create_dir(&orphan).unwrap();
+    std::fs::write(orphan.join(".git"), "gitdir: /missing/worktree\n").unwrap();
+    assert_eq!(Place::of(&orphan).await.unwrap_err().code(), "project_unresolved");
+}
+
+#[tokio::test]
 async fn a_binding_moves_until_memories_hang_on_it() {
     let (_, store) = database().await;
-    let place = |remote: &str| Place { remote: Some(remote.into()), path: "/x".into(), branch: None, commit: None };
-    let (fork, upstream) = (place("host/me/api"), place("host/acme/api"));
+    let (fork, upstream) = (remote("host/me/api"), remote("host/acme/api"));
     store.resolve(&fork).await.unwrap();
     let target = store.resolve(&upstream).await.unwrap();
     assert_eq!(store.bind(&fork, Binding::Existing(target.id)).await.unwrap(), target);
     assert_eq!(store.resolve(&fork).await.unwrap(), target);
 
-    store.save(&Scope::Project(target.id), &draft("Kept")).await.unwrap();
+    let kept = store.save(&fork, &Scope::Project, &draft("Kept")).await.unwrap();
     assert_eq!(store.bind(&fork, Binding::New("Elsewhere".into())).await.unwrap_err().code(), "project_bound");
     assert_eq!(store.resolve(&fork).await.unwrap(), target);
     store.bind(&fork, Binding::Existing(target.id)).await.unwrap();
     assert_eq!(store.bind(&fork, Binding::Existing(Uuid::new_v4())).await.unwrap_err().code(), "project_not_found");
+    // Nothing is left to hide.
+    store.forget(kept.id, kept.revision).await.unwrap();
+    store.bind(&fork, Binding::New("Elsewhere".into())).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_revision_keeps_what_the_knowledge_is_about_until_told_otherwise() {
+    let (options, store) = database().await;
+    let saved = store.save(&nowhere(), &Scope::Global, &draft("Start")).await.unwrap();
+    let source = |file: &str| Source { file: Some(file.into()), ..Source::default() };
+    let same = store.revise(saved.id, saved.revision, Changes::default(), source("src/auth.rs"), "bob".into()).await;
+    assert_eq!(same.unwrap_err().code(), "invalid");
+    let moved = store.revise(saved.id, saved.revision, Changes::default(), source("src/token.rs"), "bob".into()).await;
+    let moved = moved.unwrap();
+    assert_eq!(store.get(saved.id).await.unwrap().current[0].source, source("src/token.rs"));
+
+    // A newer peer knows more about its sources.
+    sqlx::query("UPDATE revision SET source = '{\"file\": \"a\", \"line\": 7}' WHERE id = $1")
+        .bind(moved.revision)
+        .execute(&mut sql(&options).await)
+        .await
+        .unwrap();
+    assert_eq!(store.get(saved.id).await.unwrap().current[0].source, source("a"));
+}
+
+#[tokio::test]
+async fn a_tombstone_hides_a_text_that_is_still_there() {
+    let (options, store) = database().await;
+    let saved = store.save(&nowhere(), &Scope::Global, &draft("Start")).await.unwrap();
+    sql(&options).await.execute("UPDATE memory SET forgotten_at = now()").await.unwrap();
+    assert_eq!(store.get(saved.id).await.unwrap_err().code(), "forgotten");
+}
+
+#[tokio::test]
+async fn a_silent_server_is_unavailable_and_not_waited_for() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let options = PgConnectOptions::new().host("127.0.0.1").port(silent.local_addr().unwrap().port());
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(20), Store::open(options)).await;
+    assert_eq!(opened.expect("it gives up by itself").unwrap_err().code(), "database_unavailable");
 }
 
 #[tokio::test]
@@ -302,7 +421,7 @@ async fn an_empty_or_foreign_database_is_refused_untouched() {
         .unwrap();
     assert_eq!(tables, 0);
 
-    connection.execute("CREATE TABLE theirs (id int)").await.unwrap();
+    connection.execute("CREATE VIEW theirs AS SELECT 1 AS id").await.unwrap();
     assert_eq!(Store::init(&options).await.unwrap_err().code(), "not_empty");
 
     let (options, _) = database().await;
@@ -328,6 +447,7 @@ async fn the_command_line_answers_in_one_envelope() {
         answer
     };
     assert_eq!(run(&url, &["get", &Uuid::new_v4().to_string()])["error"]["code"], "not_initialized");
+    assert_eq!(run(&url, &["get", "not-an-id"])["error"]["code"], "invalid");
     run(&url, &["init"]);
     let saved = run(&url, &["save", "--scope", "global", "--type", "lesson", "--title", "T", "--content", "C"]);
     let id = saved["data"]["id"].as_str().unwrap();

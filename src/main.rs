@@ -68,6 +68,9 @@ struct BindArgs {
     /// Create a project with this name
     #[arg(long)]
     new: Option<String>,
+    /// The project of the repository's own remote
+    #[arg(long)]
+    remote: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -148,7 +151,16 @@ struct ReviseArgs {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let (answer, code) = match run(Cli::parse()).await {
+    let cli = match Cli::try_parse() {
+        // Help and the version are texts for a person.
+        Err(asked) if !asked.use_stderr() => asked.exit(),
+        parsed => parsed.map_err(|error| Error::invalid("arguments", error.to_string())),
+    };
+    let result = match cli {
+        Ok(cli) => run(cli).await,
+        Err(error) => Err(error),
+    };
+    let (answer, code) = match result {
         Ok(data) => (json!({ "ok": true, "data": data }), ExitCode::SUCCESS),
         Err(error) => (error.to_json(), ExitCode::FAILURE),
     };
@@ -173,11 +185,13 @@ async fn run(cli: Cli) -> Result<Value> {
             let place = Place::of(directory).await?;
             let project = match command {
                 ProjectCommand::Show => store.resolve(&place).await?,
-                ProjectCommand::Bind(BindArgs { project: Some(id), .. }) => {
-                    store.bind(&place, Binding::Existing(id)).await?
-                }
-                ProjectCommand::Bind(BindArgs { new, .. }) => {
-                    store.bind(&place, Binding::New(new.unwrap_or_default())).await?
+                ProjectCommand::Bind(args) => {
+                    let binding = match (args.project, args.new) {
+                        (Some(id), _) => Binding::Existing(id),
+                        (None, Some(name)) => Binding::New(name),
+                        (None, None) => Binding::Remote,
+                    };
+                    store.bind(&place, binding).await?
                 }
             };
             Ok(json!({ "project": project, "remote": place.remote, "path": place.path }))
@@ -197,7 +211,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 expires_at: args.expires_at,
                 clear: args.clear,
             };
-            let (source, author) = source(args.source, place);
+            let (source, author) = source(args.source, &place);
             Ok(json!(store.revise(args.id, args.expected_revision, changes, source, author).await?))
         }
         Command::Forget { id, expected_revision } => {
@@ -211,18 +225,17 @@ async fn save(store: &Store, directory: &Path, args: SaveArgs) -> Result<Value> 
     let place = Place::of(directory).await?;
     let scope = match args.scope {
         ScopeName::Global => Scope::Global,
-        ScopeName::Project => Scope::Project(store.resolve(&place).await?.id),
+        ScopeName::Project => Scope::Project,
         ScopeName::Branch => {
-            let branch = place.branch.clone().ok_or_else(|| Error::invalid("scope", "no branch is checked out"))?;
-            Scope::Branch(store.resolve(&place).await?.id, branch)
+            let branch = place.branch.clone();
+            Scope::Branch(branch.ok_or_else(|| Error::invalid("scope", "no branch is checked out"))?)
         }
         ScopeName::Session => {
             let session = args.source.session.clone();
-            let session = session.ok_or_else(|| Error::invalid("session", "the session scope needs --session"))?;
-            Scope::Session(store.resolve(&place).await?.id, session)
+            Scope::Session(session.ok_or_else(|| Error::invalid("session", "the session scope needs --session"))?)
         }
     };
-    let (source, author) = source(args.source, place);
+    let (source, author) = source(args.source, &place);
     let draft = Draft {
         kind: args.kind.as_str().to_owned(),
         title: args.title,
@@ -234,12 +247,12 @@ async fn save(store: &Store, directory: &Path, args: SaveArgs) -> Result<Value> 
         source,
         author,
     };
-    Ok(json!(store.save(&scope, &draft).await?))
+    Ok(json!(store.save(&place, &scope, &draft).await?))
 }
 
-fn source(args: SourceArgs, place: Place) -> (Source, String) {
+fn source(args: SourceArgs, place: &Place) -> (Source, String) {
     let SourceArgs { file, symbol, session, author } = args;
-    (Source { branch: place.branch, commit: place.commit, file, symbol, session }, author)
+    (Source { branch: place.branch.clone(), commit: place.commit.clone(), file, symbol, session }, author)
 }
 
 fn text(argument: String) -> Result<String> {

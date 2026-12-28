@@ -52,9 +52,12 @@ until somebody chooses. Clocks of different hosts disagree, so time never decide
 Two hosts that never met give a repository the same project, with nothing to agree on. The formula is therefore a
 contract: changing it would split the memories of every project.
 
-- A remote that is a local path does not count: on another host it is another repository.
+- A remote that means another repository on another host does not count: a local path, `localhost`, or a path in the
+  home of an unnamed SSH user. The home of a named user counts together with the name.
+- A binding by hand never turns into a binding by remote on its own. The same directory may hold another repository by
+  now, and its memories would mix with the old ones. **Cost:** one command when a local repository is first published.
 - Binding a repository to another project is refused once its project holds memories, because they would vanish from
-  sight.
+  sight. The one exception is a path whose repository has a remote by now: LAMS asked, and the user has chosen.
 
 ## An empty database is never filled on its own
 
