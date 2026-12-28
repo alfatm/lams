@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{Home, Store};
 use crate::access::{Caller, hex};
-use crate::memory::{Draft, Source};
+use crate::memory::{Draft, Revision, Source};
 use crate::{Error, Result};
 
 /// What happened. Never a text of a memory: the log outlives what is forgotten.
@@ -141,10 +141,23 @@ pub(super) fn digest(salt: Uuid, revision: Uuid, home: &Home, draft: &Draft, cre
     hex(&Sha256::digest(fields.expect("plain fields").as_bytes()))
 }
 
+/// The revisions as [`Stored`], with a condition of the caller's.
+macro_rules! select_stored {
+    ($rest:literal) => {
+        concat!(
+            "SELECT r.id, r.memory_id, m.project_id, m.scope, m.scope_key, r.type AS kind, r.title, r.content, \
+             r.topic_key, r.pinned, r.review_at, r.expires_at, r.source, r.author, r.created_at, r.salt \
+             FROM revision r JOIN memory m ON m.id = r.memory_id ",
+            $rest
+        )
+    };
+}
+pub(super) use select_stored;
+
 #[derive(sqlx::FromRow)]
-struct Stored {
-    id: Uuid,
-    memory_id: Uuid,
+pub(super) struct Stored {
+    pub id: Uuid,
+    pub memory_id: Uuid,
     project_id: Option<Uuid>,
     scope: String,
     scope_key: Option<String>,
@@ -158,14 +171,14 @@ struct Stored {
     source: Json<Source>,
     author: String,
     created_at: DateTime<Utc>,
-    salt: Uuid,
+    pub salt: Uuid,
 }
 
 impl Stored {
-    fn digest(self) -> String {
-        let home =
-            Home { memory: self.memory_id, project: self.project_id, scope: self.scope, scope_key: self.scope_key };
-        let draft = Draft {
+    pub fn into_revision(self, parents: Vec<Uuid>) -> Revision {
+        Revision {
+            revision: self.id,
+            parents,
             kind: self.kind,
             title: self.title,
             content: self.content,
@@ -175,8 +188,19 @@ impl Stored {
             expires_at: self.expires_at,
             source: self.source.0,
             author: self.author,
+            created_at: self.created_at,
+        }
+    }
+
+    pub fn digest(self) -> String {
+        let home = Home {
+            memory: self.memory_id,
+            project: self.project_id,
+            scope: self.scope.clone(),
+            scope_key: self.scope_key.clone(),
         };
-        digest(self.salt, self.id, &home, &draft, self.created_at)
+        let (salt, id, created_at) = (self.salt, self.id, self.created_at);
+        digest(salt, id, &home, &Draft::from(self.into_revision(Vec::new())), created_at)
     }
 }
 
@@ -261,7 +285,7 @@ impl Store {
 
     /// Writes down a refusal that the owner should know of, and gives the error back.
     pub(super) async fn refused(&self, event: Event, error: Error) -> Error {
-        if !matches!(error, Error::SecretFound { .. } | Error::Forbidden { .. }) {
+        if !matches!(error, Error::SecretFound { .. } | Error::InjectionFound { .. } | Error::Forbidden { .. }) {
             return error;
         }
         let written = async {
@@ -292,12 +316,7 @@ async fn verify_memories(tx: &mut PgTransaction<'_>, expected: &Expected) -> Res
     let heads: HashSet<Uuid> =
         sqlx::query_scalar("SELECT revision_id FROM memory_head").fetch_all(&mut **tx).await?.into_iter().collect();
     let mut found = HashSet::new();
-    let mut revisions = sqlx::query_as::<_, Stored>(
-        "SELECT r.id, r.memory_id, m.project_id, m.scope, m.scope_key, r.type AS kind, r.title, r.content, \
-         r.topic_key, r.pinned, r.review_at, r.expires_at, r.source, r.author, r.created_at, r.salt \
-         FROM revision r JOIN memory m ON m.id = r.memory_id",
-    )
-    .fetch(&mut **tx);
+    let mut revisions = sqlx::query_as::<_, Stored>(select_stored!("")).fetch(&mut **tx);
     while let Some(revision) = revisions.try_next().await? {
         let (id, memory) = (revision.id, revision.memory_id);
         if expected.forgotten.contains(&memory) {

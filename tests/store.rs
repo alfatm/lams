@@ -9,7 +9,8 @@ use std::process::Command;
 use common::{Letters, database, draft, empty_database, nowhere, remote, retitle, sql};
 use lams::Error;
 use lams::access::{Area, Level};
-use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
+use lams::archive::{Archive, MemoryRecord, ProjectRecord};
+use lams::memory::{Changes, Clearable, Draft, Kind, Revision, Scope, Source};
 use lams::model::{DIMENSIONS, Embed, Model};
 use lams::project::Place;
 use lams::store::search::{Found, Query, Reindexed};
@@ -63,7 +64,7 @@ async fn whole_life(store: &Store) {
 
     assert_eq!(store.resolve(&respelled).await.unwrap_err().code(), "project_ambiguous");
     let changes = Changes { title: Some("Two".into()), clear: vec![Clearable::ExpiresAt], ..Changes::default() };
-    let second = store.revise(first.id, first.revision, changes, Source::default(), "bob".into()).await.unwrap();
+    let second = store.revise(first.id, &[first.revision], changes, Source::default(), "bob".into()).await.unwrap();
     let read = store.get(first.id).await.unwrap();
     let [revised] = read.current.as_slice() else { panic!("{read:?}") };
     assert_eq!((revised.revision, revised.title.as_str(), revised.author.as_str()), (second.revision, "Two", "bob"));
@@ -80,6 +81,32 @@ async fn whole_life(store: &Store) {
     assert_eq!(search(store, &cloned, "!?").await.results[0].kind, "decision");
     store.reindex().await.unwrap();
 
+    let foreign = MemoryRecord {
+        id: Uuid::new_v4(),
+        project_id: Some(project.id),
+        scope: "project".into(),
+        scope_key: None,
+        created_at: read.current[0].created_at,
+        forgotten_at: None,
+        revisions: vec![Revision { revision: Uuid::new_v4(), parents: vec![], ..read.current[0].clone() }],
+    };
+    let mut suspect = MemoryRecord { id: Uuid::new_v4(), ..foreign.clone() };
+    suspect.revisions[0].revision = Uuid::new_v4();
+    suspect.revisions[0].title = "Гонка".into();
+    let record = ProjectRecord { id: project.id, name: "Same".into(), remotes: vec![format!("host/acme/{run}")] };
+    let archive = Archive { projects: vec![record], memories: vec![foreign.clone(), suspect.clone()] };
+    let imported = store.import(&archive, false).await.unwrap();
+    assert_eq!((imported.memories, imported.quarantined, imported.refused.len()), (1, 1, 0), "{imported:?}");
+    assert_eq!(store.import(&archive, false).await.unwrap().unchanged, 1);
+    assert!(store.export().await.unwrap().memories.contains(&foreign));
+    let waiting = store.quarantined().await.unwrap().into_iter().find(|held| held.memory_id == suspect.id).unwrap();
+    assert_eq!(store.held(waiting.id).await.unwrap().record, suspect);
+    store.accept(waiting.id, None).await.unwrap();
+    assert_eq!(store.get(suspect.id).await.unwrap().current[0].title, "Гонка");
+    let gone = MemoryRecord { forgotten_at: Some(suspect.created_at), revisions: vec![], ..suspect };
+    let gone = Archive { projects: vec![], memories: vec![gone] };
+    assert_eq!(store.import(&gone, false).await.unwrap().forgotten, 1);
+
     let name = run.to_string();
     let agent = store.clone().sign_in(&store.add_principal(&name).await.unwrap()).await.unwrap();
     assert_eq!(agent.get(first.id).await.unwrap_err().code(), "forbidden");
@@ -93,9 +120,9 @@ async fn whole_life(store: &Store) {
 
     let stale = retitle(store, first.id, first.revision, "Three").await.unwrap_err();
     assert!(matches!(stale, Error::RevisionConflict { current, .. } if current == [second.revision]));
-    let stale = store.forget(first.id, first.revision).await.unwrap_err();
+    let stale = store.forget(first.id, &[first.revision]).await.unwrap_err();
     assert_eq!(stale.code(), "revision_conflict");
-    store.forget(first.id, second.revision).await.unwrap();
+    store.forget(first.id, &[second.revision]).await.unwrap();
     assert_eq!(store.get(first.id).await.unwrap_err().code(), "forgotten");
 }
 
@@ -126,7 +153,7 @@ async fn a_search_shows_only_what_its_place_may_see() {
     let expired = Draft { expires_at: "2020-01-01T00:00:00Z".parse().ok(), ..draft("Lantern expired") };
     store.save(&on("main"), &Scope::Project, &expired).await.unwrap();
     let forgotten = store.save(&on("main"), &Scope::Project, &draft("Lantern forgotten")).await.unwrap();
-    store.forget(forgotten.id, forgotten.revision).await.unwrap();
+    store.forget(forgotten.id, &[forgotten.revision]).await.unwrap();
 
     let set = |titles: &[&str]| titles.iter().map(|title| (*title).to_owned()).collect::<BTreeSet<_>>();
     let shared = ["Lantern everywhere", "Lantern in the project"];
@@ -228,7 +255,7 @@ async fn nobody_waits_for_the_model_and_a_search_shows_no_replaced_text() {
     let started = std::time::Instant::now();
     let (late, waited) = tokio::join!(retitle(&slow, saved.id, revised.revision, "Newer candle"), async {
         pause().await;
-        store.forget(saved.id, revised.revision).await.unwrap();
+        store.forget(saved.id, &[revised.revision]).await.unwrap();
         started.elapsed()
     });
     assert!(waited.as_millis() < 650, "{waited:?}");
@@ -320,7 +347,7 @@ async fn forget_erases_the_text_of_every_revision_and_leaves_a_tombstone() {
     let saved = store.save(&nowhere(), &Scope::Global, &draft("Secret plan")).await.unwrap();
     let revised = retitle(&store, saved.id, saved.revision, "Better plan").await.unwrap();
     let other = store.save(&nowhere(), &Scope::Global, &draft("Other")).await.unwrap();
-    store.forget(saved.id, revised.revision).await.unwrap();
+    store.forget(saved.id, &[revised.revision]).await.unwrap();
 
     let mut connection = sql(&options).await;
     let left: Vec<Uuid> =
@@ -333,8 +360,8 @@ async fn forget_erases_the_text_of_every_revision_and_leaves_a_tombstone() {
     assert_eq!(tombstones, [saved.id]);
 
     assert_eq!(retitle(&store, saved.id, revised.revision, "Back").await.unwrap_err().code(), "forgotten");
-    store.forget(saved.id, revised.revision).await.unwrap();
-    assert_eq!(store.forget(Uuid::new_v4(), revised.revision).await.unwrap_err().code(), "not_found");
+    store.forget(saved.id, &[revised.revision]).await.unwrap();
+    assert_eq!(store.forget(Uuid::new_v4(), &[revised.revision]).await.unwrap_err().code(), "not_found");
 }
 
 #[tokio::test]
@@ -598,7 +625,7 @@ async fn a_binding_moves_until_memories_hang_on_it() {
     store.bind(&upstream, Binding::Existing(target.id)).await.unwrap();
     assert_eq!(store.bind(&fork, Binding::Existing(Uuid::new_v4())).await.unwrap_err().code(), "project_not_found");
     // Nothing is left to hide.
-    store.forget(kept.id, kept.revision).await.unwrap();
+    store.forget(kept.id, &[kept.revision]).await.unwrap();
     store.bind(&upstream, Binding::New("Elsewhere".into())).await.unwrap();
 }
 
@@ -636,32 +663,25 @@ async fn a_directory_bound_by_hand_is_remembered_when_it_becomes_a_repository() 
 
 #[tokio::test]
 async fn a_revision_keeps_what_the_knowledge_is_about_until_told_otherwise() {
-    let (options, store) = database().await;
+    let (_, store) = database().await;
     let saved = store.save(&nowhere(), &Scope::Global, &draft("Start")).await.unwrap();
     let source = |file: &str| Source { file: Some(file.into()), ..Source::default() };
-    let same = store.revise(saved.id, saved.revision, Changes::default(), source("src/auth.rs"), "bob".into()).await;
+    let same = store.revise(saved.id, &[saved.revision], Changes::default(), source("src/auth.rs"), "bob".into()).await;
     assert_eq!(same.unwrap_err().code(), "invalid");
-    let moved = store.revise(saved.id, saved.revision, Changes::default(), source("src/token.rs"), "bob".into()).await;
+    let moved =
+        store.revise(saved.id, &[saved.revision], Changes::default(), source("src/token.rs"), "bob".into()).await;
     let moved = moved.unwrap();
     assert_eq!(store.get(saved.id).await.unwrap().current[0].source, source("src/token.rs"));
 
     // The symbol was in the old file.
     let named = Source { symbol: Some("refresh".into()), ..source("src/token.rs") };
-    let named = store.revise(saved.id, moved.revision, Changes::default(), named, "bob".into()).await.unwrap();
-    let moved = store.revise(saved.id, named.revision, Changes::default(), source("src/new.rs"), "bob".into()).await;
+    let named = store.revise(saved.id, &[moved.revision], Changes::default(), named, "bob".into()).await.unwrap();
+    let moved = store.revise(saved.id, &[named.revision], Changes::default(), source("src/new.rs"), "bob".into()).await;
     let moved = moved.unwrap();
     assert_eq!(store.get(saved.id).await.unwrap().current[0].source, source("src/new.rs"));
     let changes = Changes { clear: vec![Clearable::File], ..Changes::default() };
-    let moved = store.revise(saved.id, moved.revision, changes, Source::default(), "bob".into()).await.unwrap();
+    store.revise(saved.id, &[moved.revision], changes, Source::default(), "bob".into()).await.unwrap();
     assert_eq!(store.get(saved.id).await.unwrap().current[0].source, Source::default());
-
-    // A newer peer knows more about its sources.
-    sqlx::query("UPDATE revision SET source = '{\"file\": \"a\", \"line\": 7}' WHERE id = $1")
-        .bind(moved.revision)
-        .execute(&mut sql(&options).await)
-        .await
-        .unwrap();
-    assert_eq!(store.get(saved.id).await.unwrap().current[0].source, source("a"));
 }
 
 #[tokio::test]

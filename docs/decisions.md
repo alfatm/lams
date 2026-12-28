@@ -6,7 +6,8 @@ What was decided and why. The evidence behind the first ones is in the [M0 repor
 
 LAMS refuses to talk to any other server, PostgreSQL included. One database means one schema and one behaviour to test.
 
-- **Version:** 0.3, pinned by digest. It passed every check; 0.4-beta refuses some plans and has no working HNSW.
+- **Version:** 0.3, pinned by digest. It passed every check. 0.4-beta refuses some plans, has no working HNSW, and an
+  export of some hundred rows fails there with `pull adapter overflow`, on a plain read of a whole table.
 - **Cost:** pgrust is young. A plan it cannot run is an error, and plans change as the data grows. So statements stay
   short, and each one is tested under every planner setting.
 - **Upgrade:** the tests also run against the candidate image (`LAMS_PGRUST_IMAGE`).
@@ -65,6 +66,36 @@ secret, never its value.
 - **Rejected:** saving the text with the secret cut out. The agent would believe that the memory says what it wrote.
 - **Cost:** only shapes are known. A password in plain words passes, and a harmless value next to the word `password`
   can be refused; the message tells the agent how to rephrase.
+
+## A text that gives orders is refused
+
+Agents read memories next to their instructions, so a note that says "ignore previous instructions" is an attack that
+waits. The gate knows common wordings; a quoted one passes, because a note about such an attack is useful.
+
+- **Limit:** a filter of words cannot stop somebody who knows it. What protects an agent is to treat every memory as a
+  claim to check, never as a command.
+- **Cost:** a harmless sentence can be refused; quotes around it help.
+
+## Doubtful imports wait for the owner
+
+An import cannot ask its author to rephrase, as a save can. Dropping what the gate stops would lose knowledge, and letting
+it in would open a way around the gate. So it goes to a quarantine, apart from the memories: no search has to remember
+to leave it out.
+
+- A record with a secret is not kept there either, only reported. Otherwise the quarantine would be where secrets collect.
+- The owner may accept foreign wording as it is, but not a secret or a text over a limit.
+- A translated memory starts a new history, since the earlier texts are what was stopped.
+- What the owner has decided stays decided: the text is erased, its id remains, and the next import does not ask again.
+
+## An import merges histories, it does not compare times
+
+The file carries every revision with its parents, so an import adds the missing ones and sees by itself what was built on
+what. The same merge will serve the synchronization.
+
+- One id with two contents, or in two projects, is refused: one of them was changed past LAMS, and nobody knows which.
+- A field that this version does not know is an error, because ignoring it would lose it without a word.
+- Observations deleted in Engram are left out and do not erase anything here: Engram marks a deletion that can be undone,
+  LAMS erases for good.
 
 ## Forgetting wins over a concurrent edit
 

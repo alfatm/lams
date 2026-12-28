@@ -43,10 +43,11 @@ exit code is 1 on an error. Only `--help` and `--version` print plain text.
 |---|---|
 | Language | English; other languages only inside double quotes or backticks |
 | Secrets | refused: known token formats, private keys, passwords in URLs, `password = …`; placeholders like `<token>` pass |
+| Orders to the reader | refused: "ignore previous instructions", marks of a chat template and the like; quoted ones pass |
 | Title | one line, up to 200 characters |
 | Content | up to 32 KiB |
 | Other fields | up to 512 bytes |
-| Changing a memory | names the revision you have read; if it is no longer current, nothing is saved |
+| Changing a memory | names the revision you have read; if it is no longer current, nothing is saved. In a conflict it names every current one, the base first |
 | Forgetting | erases the text of every revision for good; the id stays, so the text cannot come back |
 
 `forget` removes the text from the database's answers at once. Its bytes can stay in the data files until pgrust reuses
@@ -87,6 +88,44 @@ again: the repository may have been renamed, or another one may have taken its p
 answered for is not asked about again. Memories stay in the project they were saved in, also when a repository is bound
 elsewhere later.
 
+### Moving memories
+
+```sh
+lams export memories.jsonl                    # on one host
+lams import memories.jsonl --dry-run          # on another: what would happen
+lams import memories.jsonl
+engram export engram.json --all               # from Engram
+lams import engram.json --engram --project api=<id>
+lams reindex                                  # gives the new memories their meanings
+```
+
+An import only adds: all of the file or, after an error, nothing. Repeating it changes nothing. The file holds the texts in
+plain form with their whole history, but no local paths, principals or audit. It is no backup of the database.
+
+| In the answer | Means |
+|---|---|
+| `forgotten` | forgotten on the other host, and therefore erased here too |
+| `quarantined` | the write gate would refuse them: not in English, orders to the reader, over a limit |
+| `refused` | kept nowhere: a secret, or a record that contradicts what is here |
+| `elsewhere` | the remote leads to another project here; `lams project bind` changes that |
+| `unbound` | no directory leads to the project yet: run `lams project bind --project <id>` in its repository |
+
+A memory edited on both hosts gets two current revisions and is marked `conflict`. `lams revise` with both as
+`--expected-revision` settles it.
+
+Memories in quarantine are never searched or shown to agents. The owner decides:
+
+```sh
+lams quarantine list
+lams quarantine show <id>
+lams quarantine accept <id> --title "…" --content "…"    # translated; without a text it is saved as it is
+lams quarantine drop <id>
+```
+
+From Engram come the living observations with their last text; its export has no earlier ones. `--project` puts those of
+an Engram project into one of LAMS, the others become projects of their own. Prompts, relations and sessions stay behind
+and are counted in `left_out`. A superseded observation can be read, but the search does not show it.
+
 ### Access
 
 Whoever has the address of the database is the owner and may do everything. Agents that go through LAMS get a token
@@ -99,7 +138,7 @@ lams principal revoke claude                               # at once and for goo
 LAMS_TOKEN=<token> lams search "retries"
 ```
 
-Binding projects, principals, the audit and `reindex` stay with the owner. A refusal names the project it is about, so
+Binding projects, principals, the audit, `reindex`, export, import and the quarantine stay with the owner. A refusal names the project it is about, so
 that the owner knows what to grant.
 
 ### Audit
@@ -111,7 +150,7 @@ refused in a memory. The log never holds a text of a memory. Reading is not logg
 `head` of the log. Keep that somewhere else: `lams audit verify --head <head>` later proves that nothing up to there
 was rewritten or cut off. Without it, somebody with full access to the database can rewrite the log as a whole.
 
-Not checked: principals, grants and bindings themselves, and what the search derives from the texts. The log only tells
+Not checked: principals, grants, bindings and the quarantine themselves, and what the search derives from the texts. The log only tells
 which of them went through LAMS.
 
 ## Development

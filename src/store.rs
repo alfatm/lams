@@ -20,7 +20,9 @@ use crate::{Error, Result, gate, words};
 
 pub mod audit;
 pub mod principals;
+pub mod quarantine;
 pub mod search;
+pub mod transfer;
 
 use audit::{Event, digest, record};
 
@@ -232,14 +234,9 @@ impl Store {
         self.require(&mut tx, Area::of_memory(project), Level::Write).await?;
         let (scope, scope_key) = scope.columns();
         let home = Home { memory: saved.id, project, scope: scope.into(), scope_key: scope_key.map(str::to_owned) };
-        sqlx::query("INSERT INTO memory (id, project_id, scope, scope_key) VALUES ($1, $2, $3, $4)")
-            .bind(home.memory)
-            .bind(home.project)
-            .bind(&home.scope)
-            .bind(&home.scope_key)
-            .execute(&mut *tx)
-            .await?;
-        let digest = insert_revision(&mut tx, saved.revision, &home, &draft, meaning).await?;
+        insert_memory(&mut tx, &home, Utc::now()).await?;
+        let new = New { id: saved.revision, parents: &[], created_at: Utc::now(), meaning };
+        let digest = insert_revision(&mut tx, new, &home, &draft).await?;
         record(&mut tx, &self.caller, Event { digest: Some(digest), ..home.event("save", saved.revision) }).await?;
         tx.commit().await?;
         Ok(saved)
@@ -283,11 +280,12 @@ impl Store {
         Ok(Memory { id, project_id, scope, scope_key, conflict: current.len() > 1, current })
     }
 
-    /// Writes a new revision on top of the one the caller has read.
+    /// Writes a new revision on top of the current ones, all of which the caller has read. The first one named
+    /// gives the values that stay; the others are thereby settled.
     pub async fn revise(
         &self,
         id: Uuid,
-        expected: Uuid,
+        expected: &[Uuid],
         changes: Changes,
         source: Source,
         author: String,
@@ -302,7 +300,7 @@ impl Store {
     async fn try_revise(
         &self,
         id: Uuid,
-        expected: Uuid,
+        expected: &[Uuid],
         changes: Changes,
         source: Source,
         author: String,
@@ -313,16 +311,16 @@ impl Store {
             "SELECT id, '{}'::uuid[] AS parents, type AS kind, title, content, topic_key, pinned, review_at, \
              expires_at, source, author, created_at FROM revision WHERE id = $1",
         )
-        .bind(expected)
+        .bind(expected[0])
         .fetch_one(&mut *tx)
         .await?;
         // The model takes its time, and nobody should wait for it. The revision itself never changes.
         tx.commit().await?;
-        let base = Draft::from(base);
+        let base = Draft::from(Revision::from(base));
         let draft = changes.apply(base.clone(), source, author);
         let written_by = |draft: &Draft| Draft { source: Source::default(), author: String::new(), ..draft.clone() };
         let about = |draft: &Draft| (draft.source.file.clone(), draft.source.symbol.clone());
-        if written_by(&draft) == written_by(&base) && about(&draft) == about(&base) {
+        if expected.len() == 1 && written_by(&draft) == written_by(&base) && about(&draft) == about(&base) {
             return Err(Error::invalid("changes", "they leave the memory as it is"));
         }
         gate::check(&draft)?;
@@ -330,25 +328,17 @@ impl Store {
         let saved = Saved { id, revision: Uuid::now_v7() };
         let mut tx = self.pool.begin().await?;
         let home = self.lock_current(&mut tx, id, expected).await?;
-        sqlx::query("DELETE FROM memory_head WHERE memory_id = $1 AND revision_id = $2")
-            .bind(id)
-            .bind(expected)
-            .execute(&mut *tx)
-            .await?;
-        let digest = insert_revision(&mut tx, saved.revision, &home, &draft, meaning).await?;
-        sqlx::query("INSERT INTO revision_parent (revision_id, parent_id) VALUES ($1, $2)")
-            .bind(saved.revision)
-            .bind(expected)
-            .execute(&mut *tx)
-            .await?;
-        let event = Event { digest: Some(digest), previous: vec![expected], ..home.event("revise", saved.revision) };
+        let new = New { id: saved.revision, parents: expected, created_at: Utc::now(), meaning };
+        let digest = insert_revision(&mut tx, new, &home, &draft).await?;
+        let previous = expected.to_vec();
+        let event = Event { digest: Some(digest), previous, ..home.event("revise", saved.revision) };
         record(&mut tx, &self.caller, event).await?;
         tx.commit().await?;
         Ok(saved)
     }
 
     /// Erases every revision and leaves the tombstone. Forgetting twice is no error.
-    pub async fn forget(&self, id: Uuid, expected: Uuid) -> Result<()> {
+    pub async fn forget(&self, id: Uuid, expected: &[Uuid]) -> Result<()> {
         let forgotten = self.try_forget(id, expected).await;
         match forgotten {
             Ok(()) | Err(Error::Forgotten(_)) => Ok(()),
@@ -356,20 +346,20 @@ impl Store {
         }
     }
 
-    async fn try_forget(&self, id: Uuid, expected: Uuid) -> Result<()> {
+    async fn try_forget(&self, id: Uuid, expected: &[Uuid]) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let home = self.lock_current(&mut tx, id, expected).await?;
-        sqlx::query("DELETE FROM revision WHERE memory_id = $1").bind(id).execute(&mut *tx).await?;
-        sqlx::query("UPDATE memory SET forgotten_at = now() WHERE id = $1").bind(id).execute(&mut *tx).await?;
-        let event = Event { memory: Some(id), project: home.project, previous: vec![expected], ..Event::new("forget") };
+        erase(&mut tx, id, Utc::now()).await?;
+        let previous = expected.to_vec();
+        let event = Event { memory: Some(id), project: home.project, previous, ..Event::new("forget") };
         record(&mut tx, &self.caller, event).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    /// Locks the memory until the transaction ends and checks that the caller may change it and has read its
-    /// only current revision.
-    async fn lock_current(&self, tx: &mut PgTransaction<'_>, id: Uuid, expected: Uuid) -> Result<Home> {
+    /// Locks the memory until the transaction ends and checks that the caller may change it and has read
+    /// every current revision.
+    async fn lock_current(&self, tx: &mut PgTransaction<'_>, id: Uuid, expected: &[Uuid]) -> Result<Home> {
         let row = sqlx::query_as::<_, (Option<Uuid>, String, Option<String>, bool)>(
             "SELECT project_id, scope, scope_key, forgotten_at IS NOT NULL FROM memory WHERE id = $1 FOR UPDATE",
         )
@@ -387,8 +377,9 @@ impl Store {
         .bind(id)
         .fetch_all(&mut **tx)
         .await?;
-        if current != [expected] {
-            return Err(Error::RevisionConflict { expected, current });
+        let read_all = expected.len() == current.len() && current.iter().all(|id| expected.contains(id));
+        if !read_all {
+            return Err(Error::RevisionConflict { expected: expected.to_vec(), current });
         }
         Ok(Home { memory: id, project, scope, scope_key })
     }
@@ -400,18 +391,18 @@ impl Home {
     }
 }
 
-/// Returns the digest for the audit.
-async fn insert_revision(
-    tx: &mut PgTransaction<'_>,
+struct New<'a> {
     id: Uuid,
-    home: &Home,
-    draft: &Draft,
+    parents: &'a [Uuid],
+    created_at: DateTime<Utc>,
     meaning: Option<Vec<f32>>,
-) -> Result<String> {
-    let (salt, created_at) = (Uuid::new_v4(), Utc::now());
-    // As exact as the database keeps them, or the digest would not match what is read back.
-    let stored = |time: Option<DateTime<Utc>>| time.map(|time| time.trunc_subsecs(6));
-    let draft = &Draft { review_at: stored(draft.review_at), expires_at: stored(draft.expires_at), ..draft.clone() };
+}
+
+/// The new revision becomes current in place of its parents. Returns the digest for the audit.
+async fn insert_revision(tx: &mut PgTransaction<'_>, new: New<'_>, home: &Home, draft: &Draft) -> Result<String> {
+    let New { id, parents, created_at, meaning } = new;
+    let (salt, created_at) = (Uuid::new_v4(), created_at.trunc_subsecs(6));
+    let draft = &draft.clone().rounded();
     let title = words::plain(&draft.title);
     let about = [&draft.topic_key, &draft.source.file, &draft.source.symbol];
     let about = words::plain(&about.into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join(" "));
@@ -443,12 +434,42 @@ async fn insert_revision(
     if let Some(meaning) = meaning {
         search::insert_meaning(tx, id, meaning).await?;
     }
+    sqlx::query("INSERT INTO revision_parent (revision_id, parent_id) SELECT $1, unnest($2::uuid[])")
+        .bind(id)
+        .bind(parents)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM memory_head WHERE memory_id = $1 AND revision_id = ANY($2)")
+        .bind(home.memory)
+        .bind(parents)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query("INSERT INTO memory_head (memory_id, revision_id) VALUES ($1, $2)")
         .bind(home.memory)
         .bind(id)
         .execute(&mut **tx)
         .await?;
     Ok(digest(salt, id, home, draft, created_at))
+}
+
+async fn insert_memory(tx: &mut PgTransaction<'_>, home: &Home, created_at: DateTime<Utc>) -> Result<()> {
+    sqlx::query("INSERT INTO memory (id, project_id, scope, scope_key, created_at) VALUES ($1, $2, $3, $4, $5)")
+        .bind(home.memory)
+        .bind(home.project)
+        .bind(&home.scope)
+        .bind(&home.scope_key)
+        .bind(created_at)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Leaves the tombstone. What waits in the quarantine about this memory goes too.
+async fn erase(tx: &mut PgTransaction<'_>, memory: Uuid, at: DateTime<Utc>) -> Result<()> {
+    sqlx::query("DELETE FROM revision WHERE memory_id = $1").bind(memory).execute(&mut **tx).await?;
+    sqlx::query("UPDATE quarantine SET record = NULL WHERE memory_id = $1").bind(memory).execute(&mut **tx).await?;
+    sqlx::query("UPDATE memory SET forgotten_at = $2 WHERE id = $1").bind(memory).bind(at).execute(&mut **tx).await?;
+    Ok(())
 }
 
 /// The binding stays as it is until the transaction ends.
@@ -579,23 +600,26 @@ async fn project_by_id(tx: &mut PgTransaction<'_>, id: Uuid) -> Result<Option<Pr
     Ok(name.map(|name| Project { id, name }))
 }
 
-async fn insert_project(tx: &mut PgTransaction<'_>, project: &Project) -> Result<()> {
-    sqlx::query("INSERT INTO project (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING")
+/// Whether it is new.
+async fn insert_project(tx: &mut PgTransaction<'_>, project: &Project) -> Result<bool> {
+    let inserted = sqlx::query("INSERT INTO project (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING")
         .bind(project.id)
         .bind(&project.name)
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    Ok(inserted.rows_affected() > 0)
 }
 
-async fn insert_alias(tx: &mut PgTransaction<'_>, kind: &str, key: &str, project: Uuid) -> Result<()> {
-    sqlx::query("INSERT INTO project_alias (kind, key, project_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
-        .bind(kind)
-        .bind(key)
-        .bind(project)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
+/// Whether it was not bound yet.
+async fn insert_alias(tx: &mut PgTransaction<'_>, kind: &str, key: &str, project: Uuid) -> Result<bool> {
+    let inserted =
+        sqlx::query("INSERT INTO project_alias (kind, key, project_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
+            .bind(kind)
+            .bind(key)
+            .bind(project)
+            .execute(&mut **tx)
+            .await?;
+    Ok(inserted.rows_affected() > 0)
 }
 
 async fn connect(options: &PgConnectOptions) -> Result<PgConnection> {
@@ -690,22 +714,6 @@ impl From<RevisionRow> for Revision {
             source: row.source.0,
             author: row.author,
             created_at: row.created_at,
-        }
-    }
-}
-
-impl From<RevisionRow> for Draft {
-    fn from(row: RevisionRow) -> Self {
-        Self {
-            kind: row.kind,
-            title: row.title,
-            content: row.content,
-            topic_key: row.topic_key,
-            pinned: row.pinned,
-            review_at: row.review_at,
-            expires_at: row.expires_at,
-            source: row.source.0,
-            author: row.author,
         }
     }
 }

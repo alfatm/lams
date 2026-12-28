@@ -46,18 +46,18 @@ async fn a_principal_reaches_only_what_it_was_granted() {
     // Reading is not writing.
     assert_eq!(code(reader.save(&ours, &Scope::Project, &draft("New")).await), "forbidden");
     assert_eq!(code(retitle(&reader, mine.id, mine.revision, "New").await), "forbidden");
-    assert_eq!(code(reader.forget(mine.id, mine.revision).await), "forbidden");
+    assert_eq!(code(reader.forget(mine.id, &[mine.revision]).await), "forbidden");
     owner.get(mine.id).await.unwrap();
 
     let writer = agent(&owner, "writer", &[(Area::All, Level::Write)]).await;
     let saved = writer.save(&remote("host/new/api"), &Scope::Project, &draft("New")).await.unwrap();
-    writer.forget(global.id, global.revision).await.unwrap();
+    writer.forget(global.id, &[global.revision]).await.unwrap();
     // It cannot sign as somebody else.
     assert_eq!(writer.get(saved.id).await.unwrap().current[0].author, "writer");
     let revised = writer
         .revise(
             saved.id,
-            saved.revision,
+            &[saved.revision],
             Changes { pinned: Some(true), ..Changes::default() },
             Source::default(),
             "alice".into(),
@@ -67,7 +67,7 @@ async fn a_principal_reaches_only_what_it_was_granted() {
     assert_eq!(writer.get(saved.id).await.unwrap().current[0].author, "writer");
 
     owner.grant("writer", Area::All, None).await.unwrap();
-    assert_eq!(code(writer.forget(saved.id, revised.revision).await), "forbidden");
+    assert_eq!(code(writer.forget(saved.id, &[revised.revision]).await), "forbidden");
     owner.verify(None).await.unwrap();
 }
 
@@ -181,7 +181,7 @@ async fn the_audit_tells_who_did_what_and_keeps_no_text() {
     let bot = agent(&owner, "bot", &[(Area::Global, Level::Write)]).await;
     let saved = bot.save(&nowhere(), &Scope::Global, &draft("Lantern")).await.unwrap();
     let revised = retitle(&bot, saved.id, saved.revision, "Candle").await.unwrap();
-    owner.forget(saved.id, revised.revision).await.unwrap();
+    owner.forget(saved.id, &[revised.revision]).await.unwrap();
     let leak = draft(&format!("Use ghp_{}", "a1B2".repeat(9)));
     assert_eq!(code(bot.save(&nowhere(), &Scope::Global, &leak).await), "secret_found");
     bot.save(&remote("host/acme/api"), &Scope::Project, &draft("No")).await.unwrap_err();
@@ -238,7 +238,7 @@ async fn scene() -> Scene {
     let saved = owner.save(&nowhere(), &Scope::Global, &draft("One")).await.unwrap();
     retitle(&owner, saved.id, saved.revision, "Two").await.unwrap();
     let gone = owner.save(&nowhere(), &Scope::Global, &draft("Gone")).await.unwrap();
-    owner.forget(gone.id, gone.revision).await.unwrap();
+    owner.forget(gone.id, &[gone.revision]).await.unwrap();
     let head = owner.verify(None).await.unwrap().head;
     Scene { options, owner, saved: saved.id, head }
 }

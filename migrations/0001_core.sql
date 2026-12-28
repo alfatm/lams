@@ -83,6 +83,19 @@ CREATE TABLE embedding (
     PRIMARY KEY (revision_id, model)
 );
 
+-- Imported memories that the write gate would refuse, until the owner decides. The search never looks here.
+-- Without its record a row says that the owner has decided, so that the next import does not ask again.
+CREATE TABLE quarantine (
+    id         uuid PRIMARY KEY,
+    memory_id  uuid NOT NULL,
+    -- JSON as text: jsonb cannot hold every string.
+    record     text,
+    reason     text NOT NULL,
+    message    text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX quarantine_memory ON quarantine (memory_id);
+
 CREATE TABLE principal (
     id         uuid PRIMARY KEY,
     name       text NOT NULL UNIQUE,

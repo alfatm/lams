@@ -57,7 +57,7 @@ pub fn nowhere() -> Place {
 
 pub async fn retitle(store: &Store, id: Uuid, expected: Uuid, title: &str) -> Result<lams::memory::Saved> {
     let changes = Changes { title: Some(title.into()), ..Changes::default() };
-    store.revise(id, expected, changes, Source::default(), "bob".into()).await
+    store.revise(id, &[expected], changes, Source::default(), "bob".into()).await
 }
 
 /// Texts with the same letters mean the same to it.

@@ -1,6 +1,6 @@
 //! What a memory is, as callers send and receive it.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -43,6 +43,17 @@ pub enum Scope {
 }
 
 impl Scope {
+    /// The scope that a record names, if it is one and fits the rest of the record.
+    pub(crate) fn named(scope: &str, key: Option<&str>, project: Option<Uuid>) -> Option<Self> {
+        match (scope, key, project) {
+            ("global", None, None) => Some(Self::Global),
+            ("project", None, Some(_)) => Some(Self::Project),
+            ("branch", Some(branch), Some(_)) => Some(Self::Branch(branch.into())),
+            ("session", Some(session), Some(_)) => Some(Self::Session(session.into())),
+            _ => None,
+        }
+    }
+
     pub(crate) fn columns(&self) -> (&'static str, Option<&str>) {
         match self {
             Self::Global => ("global", None),
@@ -55,6 +66,7 @@ impl Scope {
 
 /// Where the knowledge came from. Only what is known: nothing here is required.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Source {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -128,7 +140,16 @@ impl Changes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+impl Draft {
+    /// As exact as the database keeps it, so that it equals what is read back.
+    pub(crate) fn rounded(self) -> Self {
+        let stored = |time: Option<DateTime<Utc>>| time.map(|time| time.trunc_subsecs(6));
+        Self { review_at: stored(self.review_at), expires_at: stored(self.expires_at), ..self }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Revision {
     pub revision: Uuid,
     pub parents: Vec<Uuid>,
@@ -154,6 +175,22 @@ pub struct Memory {
     /// More than one current revision: they were written apart and somebody has to choose.
     pub conflict: bool,
     pub current: Vec<Revision>,
+}
+
+impl From<Revision> for Draft {
+    fn from(revision: Revision) -> Self {
+        Self {
+            kind: revision.kind,
+            title: revision.title,
+            content: revision.content,
+            topic_key: revision.topic_key,
+            pinned: revision.pinned,
+            review_at: revision.review_at,
+            expires_at: revision.expires_at,
+            source: revision.source,
+            author: revision.author,
+        }
+    }
 }
 
 /// What a write answers with: the ids the next call needs.

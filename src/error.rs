@@ -17,9 +17,10 @@ pub enum Error {
     #[error("the memory {0} was forgotten: its text is erased and cannot be brought back; save a new memory instead")]
     Forgotten(Uuid),
     #[error(
-        "the memory has changed since the revision you expected; read it again and repeat the change on its current revision. Nothing was saved"
+        "the memory has other current revisions than those you expected; read it again and repeat the change on all that \
+         are current now. Nothing was saved"
     )]
-    RevisionConflict { expected: Uuid, current: Vec<Uuid> },
+    RevisionConflict { expected: Vec<Uuid>, current: Vec<Uuid> },
     #[error(
         "the {field} is mostly non-English. Memory is searched by words in English, so this record would not be found \
          and would be saved again as a duplicate. Translate it and retry; keep quoted errors, identifiers and UI \
@@ -31,6 +32,11 @@ pub enum Error {
          agents. Say where the secret is kept instead, or put a placeholder like <token> in its place. Nothing was saved"
     )]
     SecretFound { field: &'static str, kind: &'static str },
+    #[error(
+        "the {field} reads like an order to the agent that finds it ({marker}). A memory is a statement of what is true, \
+         not a command. Rephrase it, or put the quoted words in double quotes or backticks. Nothing was saved"
+    )]
+    InjectionFound { field: &'static str, marker: &'static str },
     #[error("invalid {field}: {reason}")]
     Invalid { field: &'static str, reason: String },
     #[error("cannot read the repository at {path}: {reason}")]
@@ -131,6 +137,7 @@ impl Error {
             Self::RevisionConflict { .. } => "revision_conflict",
             Self::NotEnglish { .. } => "not_english",
             Self::SecretFound { .. } => "secret_found",
+            Self::InjectionFound { .. } => "injection_found",
             Self::Invalid { .. } => "invalid",
             Self::RepositoryUnreadable { .. } => "repository_unreadable",
             Self::ProjectUnresolved { .. } => "project_unresolved",
@@ -156,10 +163,13 @@ impl Error {
         let mut error = json!({ "code": self.code(), "message": self.to_string() });
         match self {
             Self::RevisionConflict { expected, current } => {
-                error["expected_revision"] = json!(expected);
+                error["expected_revisions"] = json!(expected);
                 error["current_revisions"] = json!(current);
             }
-            Self::NotEnglish { field } | Self::SecretFound { field, .. } | Self::Invalid { field, .. } => {
+            Self::NotEnglish { field }
+            | Self::SecretFound { field, .. }
+            | Self::InjectionFound { field, .. }
+            | Self::Invalid { field, .. } => {
                 error["field"] = json!(field);
             }
             _ => {}
