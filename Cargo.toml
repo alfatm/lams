@@ -1,0 +1,12 @@
+[package]
+name = "lams"
+version = "0.0.0"
+edition = "2024"
+description = "LAMS: Local-first Agent Memory Server (name reserved, work in progress)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/alfatm/lams"
+readme = "README.md"
+keywords = ["agent", "memory", "local-first", "llm", "server"]
+categories = ["database"]
+
+[dependencies]
