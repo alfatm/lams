@@ -58,14 +58,27 @@ second one is refused with `topic_taken` and the id of the first: revise that.
 
 ### Agents
 
-`lams mcp` serves one agent over its standard streams, in the directory it is started in. Give each agent a principal, so
-that you see who wrote what and can shut it out:
-
 ```sh
-lams principal add claude                      # put the token into ~/.config/lams/tokens/claude
-lams principal grant claude --all --level write
-lams --as claude mcp                           # the command for the settings of the agent
+lams connect claude-code --dry-run    # shows every file and the rights, writes nothing
+lams connect claude-code
 ```
+
+| Agent | Gets | Written to |
+|---|---|---|
+| `claude-code` | the tools, and what to know at the start of a session and after a compaction | a plugin of its own, `~/.claude/skills/lams` |
+| `opencode` | the tools, and what to know at the start of a session | a plugin of its own, and one entry in `opencode.json` |
+| `t3code` | the tools, for every agent that T3 Code starts | one entry in the `settings.json` of T3 Code |
+
+- The agent becomes a principal of its own, with a token in the settings of LAMS and the right to read and write every
+  project. Narrow it with `lams principal ungrant` and `grant`; `lams principal revoke` shuts it out.
+- In the files of others LAMS adds its entry and leaves the rest as it is. It refuses a file with comments, and one that
+  has another `lams` already.
+- Claude Code and OpenCode bring their own connection into T3 Code. Connect `t3code` only for agents that have none,
+  or the others see the tools twice.
+- Without the database an agent is told so within three seconds and works on.
+
+Any other agent with MCP takes the command `lams --as <name> mcp`, in the directory of the project. Make the principal
+first and put its token into `tokens/<name>` (see Settings).
 
 | Tool | Does |
 |---|---|
@@ -75,10 +88,13 @@ lams --as claude mcp                           # the command for the settings of
 | `mem_summary` | hand the session over to the next one; calling it again replaces the summary |
 | `mem_forget` | erase for good |
 
+In a directory that belongs to no project the search and the context show the global memories and say so.
+
 Everything else stays with you and the command line. An agent starts without the database too: its calls answer
 `database_unavailable` until the database is back. After `lams model install` restart what is running.
 
-The session is one run of `lams mcp`; `LAMS_SESSION` gives it a name of your own, so that a restart continues it.
+A session has the name that the agent was told at its start. Without one it is one run of `lams mcp`, or what `LAMS_SESSION`
+says.
 
 ### HTTP
 

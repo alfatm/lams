@@ -13,7 +13,7 @@ use super::Store;
 use super::audit::Event;
 use crate::access::{Area, Level};
 use crate::memory::{Kind, Scope};
-use crate::project::{Place, Project};
+use crate::project::Place;
 use crate::rank::{Lanes, Term, merge};
 use crate::{Error, Result, gate, model, words};
 
@@ -252,19 +252,24 @@ impl Store {
         if let Some(session) = &query.session {
             gate::check_scope(&Scope::Session(session.clone()))?;
         }
-        let (Project { id: project, .. }, bound) = self.project_of(tx, place).await?;
         let global = self.is_allowed(tx, Area::Global, Level::Read).await?;
+        let kinds = (!query.kinds.is_empty()).then(|| query.kinds.iter().map(|kind| kind.as_str()).collect());
+        let (branch, session) = (place.branch.as_deref(), query.session.as_deref());
+        let found = self.project_of(tx, place).await;
+        let (project, bound) = match found {
+            Ok((project, bound)) => (project.id, bound),
+            // Outside a project the preferences of the user hold too.
+            Err(error @ Error::ProjectUnresolved { .. }) if global => {
+                let viewer = Viewer { project: None, branch, session, kinds, global };
+                return Ok(Sight { viewer, bound: None, unread: Some(format!("global memories only: {error}")) });
+            }
+            Err(error) => return Err(error),
+        };
         let own = self.is_allowed(tx, Area::Project(project), Level::Read).await?;
         if !global {
             self.require(tx, Area::Project(project), Level::Read).await?;
         }
-        let viewer = Viewer {
-            project: own.then_some(project),
-            branch: place.branch.as_deref(),
-            session: query.session.as_deref(),
-            kinds: (!query.kinds.is_empty()).then(|| query.kinds.iter().map(|kind| kind.as_str()).collect()),
-            global,
-        };
+        let viewer = Viewer { project: own.then_some(project), branch, session, kinds, global };
         let unread = (!own).then(|| format!("global memories only: there is no grant to read the project {project}"));
         Ok(Sight { viewer, bound, unread })
     }

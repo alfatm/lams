@@ -29,7 +29,7 @@ part of the contract:
 
 | Where | Text |
 |---|---|
-| MCP server instructions | Memory is kept in English. Search matches words, so the same fact saved in two languages becomes two records that never meet: duplicates and contradictions between them go unnoticed, and an English query may miss the other one. Other agents and hosts read this memory too. Write and search in English whatever language you speak with the user. Keep identifiers, paths, error messages and quoted UI text exactly as they are: they are searched literally. |
+| MCP server instructions (Claude Code and OpenCode show them to the model) | Memory is kept in English. Search matches words, so the same fact saved in two languages becomes two records that never meet: duplicates and contradictions between them go unnoticed, and an English query may miss the other one. Other agents and hosts read this memory too. Write and search in English whatever language you speak with the user. Keep identifiers, paths, error messages and quoted UI text exactly as they are: they are searched literally. |
 | Descriptions of the tools that save, revise, summarize and search | English only: search matches words, so a record in another language is not found and gets duplicated. Quote original strings verbatim. |
 | The `not_english` error | in the answer itself |
 
@@ -131,6 +131,27 @@ whole databases stays in the command line.
   until somebody needs them.
 - A refusal is an answer of the tool, not a protocol error: the agent has to read it.
 - The names, schemas and texts are fixed by a test, because every installed agent depends on them.
+
+## An agent is connected without touching what is the user's
+
+- **Claude Code** loads a plugin from a directory of its own, so its settings stay as they are.
+- **OpenCode and T3 Code** need one entry in a settings file. It is put into the text, and nothing else is reformatted. A
+  file that LAMS cannot read exactly is refused, not guessed at.
+- **Tokens stay out of the settings of agents**, because people keep those in Git. The command only names the principal.
+- **All projects, reading and writing, by default:** otherwise the first save in every new repository would fail.
+  **Cost:** one agent sees the memories of all projects until its grant is narrowed.
+
+## The hook only tells, and never stops anybody
+
+At the start of a session the agent gets the context, bounded in size and time. Whatever goes wrong becomes one sentence
+that says the memory is missing, so that the agent does not take silence for an empty memory.
+
+- **No hook records anything.** Prompts and transcripts hold secrets and noise; what is worth keeping is decided by the
+  agent. **Cost:** a session that ends without `mem_summary` leaves no summary.
+- **No separate skill.** Claude Code and OpenCode give the server's instructions to the model in every session, and a skill
+  would repeat them. T3 Code does not pass them on; there the descriptions of the tools carry the rules.
+- **The hook tells the agent the name of its session**, because the server cannot know it: one server outlives a `/clear`,
+  and a resumed session starts a new one.
 
 ## HTTP is for this host only, and always with a token
 

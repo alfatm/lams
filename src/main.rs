@@ -10,6 +10,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use lams::access::{Area, Level};
 use lams::archive::Archive;
 use lams::config::{self, Access, Config, LazyStore};
+use lams::connect::{self, Agent, Homes};
 use lams::error::without_secrets;
 use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
 use lams::model;
@@ -18,7 +19,7 @@ use lams::store::quarantine::Rewording;
 use lams::store::search::{LIMIT_MAX, Query};
 use lams::store::{Binding, Store};
 use lams::tools::{Tools, envelope};
-use lams::{Error, Result, engram, http, mcp};
+use lams::{Error, Result, engram, hook, http, mcp};
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use uuid::Uuid;
@@ -80,6 +81,20 @@ enum Command {
     },
     /// Serve one agent over the standard streams (MCP)
     Mcp,
+    /// Make an agent of this host use LAMS
+    Connect {
+        #[arg(value_enum)]
+        agent: Agent,
+        /// The name it signs with; its own by default
+        #[arg(long)]
+        principal: Option<String>,
+        /// Show what would be written, and write nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Called by the hooks of an agent, with their JSON on the standard input. Never fails
+    #[command(subcommand)]
+    Hook(HookCommand),
     /// Serve the programs of this host over HTTP: REST and MCP. Every request brings the token of a principal
     Serve {
         /// A loopback address: the tokens are sent in the clear
@@ -150,6 +165,12 @@ enum QuarantineCommand {
     Drop {
         id: Uuid,
     },
+}
+
+#[derive(Clone, Copy, Subcommand)]
+enum HookCommand {
+    /// Tell the agent what to know at the start
+    SessionStart,
 }
 
 #[derive(Subcommand)]
@@ -336,6 +357,9 @@ struct ReviseArgs {
     source: SourceArgs,
 }
 
+/// More than any agent sends.
+const HOOK_INPUT_MAX: u64 = 1024 * 1024;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
@@ -345,11 +369,16 @@ async fn main() -> ExitCode {
     };
     // What this door says on the standard output must be MCP and nothing else.
     let serves_mcp = cli.as_ref().is_ok_and(|cli| matches!(cli.command, Command::Mcp));
+    // The agent expects its own format here.
+    let is_hook = cli.as_ref().is_ok_and(|cli| matches!(cli.command, Command::Hook(_)));
     let result = match cli {
         Ok(cli) => run(cli).await,
         Err(error) => Err(error),
     };
-    let answer = envelope(&result);
+    let answer = match result {
+        Ok(ref said) if is_hook => said.clone(),
+        _ => envelope(&result),
+    };
     if serves_mcp {
         eprintln!("{answer}");
     } else {
@@ -370,12 +399,15 @@ fn access(settings: &Settings) -> Result<Access> {
     Ok(Access { options: options(settings)?, token, author: settings.author.clone() })
 }
 
+fn database_url(settings: &Settings) -> Result<Option<String>> {
+    match &settings.database_url {
+        Some(url) => Ok(Some(url.clone())),
+        None => Ok(Config::read(&config::directory()?)?.database_url),
+    }
+}
+
 fn options(settings: &Settings) -> Result<PgConnectOptions> {
-    let configured = match settings.database_url {
-        Some(_) => None,
-        None => Config::read(&config::directory()?)?.database_url,
-    };
-    config::connect_options(settings.database_url.as_deref().or(configured.as_deref()))
+    config::connect_options(database_url(settings)?.as_deref())
 }
 
 async fn run(cli: Cli) -> Result<Value> {
@@ -428,6 +460,19 @@ async fn run(cli: Cli) -> Result<Value> {
             let tools = Tools::new(LazyStore::new(access(&settings)?), Some(directory.to_owned()), Some(session));
             mcp::Server::new(Some(Arc::new(tools))).serve_stdio().await?;
             Ok(json!({ "served": true }))
+        }
+        Command::Connect { agent, principal, dry_run } => {
+            let missing = || Error::invalid("database_url", "say which database the agent is to use");
+            let url = database_url(&settings)?.ok_or_else(missing)?;
+            let program = std::env::current_exe().map_err(|error| Error::invalid("program", error.to_string()))?;
+            let options = connect::Options { agent, principal, dry_run };
+            let program = program.to_string_lossy();
+            connect::connect(&Homes::of_user()?, &options, access(&settings)?, &url, &program).await
+        }
+        Command::Hook(HookCommand::SessionStart) => {
+            let mut input = String::new();
+            _ = std::io::stdin().take(HOOK_INPUT_MAX).read_to_string(&mut input);
+            Ok(hook::session_start(access(&settings), &input).await)
         }
         Command::Serve { listen } => {
             // A token here would seem to stand in for those of the clients.

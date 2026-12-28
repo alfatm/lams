@@ -3,9 +3,11 @@
 pub mod access;
 pub mod archive;
 pub mod config;
+pub mod connect;
 pub mod engram;
 pub mod error;
 pub mod gate;
+pub mod hook;
 pub mod http;
 mod injection;
 pub mod mcp;

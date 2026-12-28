@@ -158,6 +158,8 @@ struct SummaryArgs {
     title: String,
     /// The goal, what was done, what was found out, what is left and in which files
     content: String,
+    /// Your session, when you were told its name at the start
+    session: Option<String>,
     /// Any directory of the repository; by default the one you work in
     directory: Option<PathBuf>,
 }
@@ -239,9 +241,9 @@ impl Tools {
         Self { store, directory, session: session.filter(|session| !session.is_empty()) }
     }
 
-    fn session(&self) -> Result<&str> {
+    fn session<'a>(&'a self, named: Option<&'a str>) -> Result<&'a str> {
         let missing = "this client does not say which session it is; over HTTP it is the header Lams-Session";
-        let session = self.session.as_deref().ok_or_else(|| Error::invalid("session", missing))?;
+        let session = named.or(self.session.as_deref()).ok_or_else(|| Error::invalid("session", missing))?;
         if session.len() > SESSION_MAX_BYTES {
             return Err(Error::invalid("session", format!("its name is longer than {SESSION_MAX_BYTES} bytes")));
         }
@@ -314,7 +316,7 @@ impl Tools {
         let scope = match args.scope {
             ScopeName::Global => Scope::Global,
             ScopeName::Project => Scope::Project,
-            ScopeName::Session => Scope::Session(self.session()?.to_owned()),
+            ScopeName::Session => Scope::Session(self.session(None)?.to_owned()),
             ScopeName::Branch => Scope::of_branch(&place)?,
         };
         let draft = Draft {
@@ -349,16 +351,17 @@ impl Tools {
     }
 
     async fn summary(&self, args: SummaryArgs) -> Result<Value> {
+        let session = self.session(args.session.as_deref())?.to_owned();
         let place = self.place(args.directory).await?;
         let draft = Draft {
             kind: Kind::Summary.as_str().into(),
             title: args.title,
             content: args.content,
-            topic_key: Some(format!("session/{}", self.session()?)),
+            topic_key: Some(format!("session/{session}")),
             pinned: false,
             review_at: None,
             expires_at: None,
-            source: self.source(&place, None, None),
+            source: Source { session: Some(session), ..self.source(&place, None, None) },
             author: self.store.access().author.clone(),
         };
         let store = self.store().await?;

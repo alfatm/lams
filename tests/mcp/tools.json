@@ -376,6 +376,13 @@
             "null"
           ]
         },
+        "session": {
+          "description": "Your session, when you were told its name at the start",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "title": {
           "description": "One line that says what the session was about",
           "type": "string"
