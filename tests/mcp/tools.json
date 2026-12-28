@@ -1,0 +1,430 @@
+[
+  {
+    "name": "mem_search",
+    "description": "Find what is known, by words, by misspelled words and by meaning. Gives short snippets; `mem_get` has the whole text. With `weak` the words hardly occur: judge whether the results are about your question at all. English only: search matches words, so a record in another language is not found and gets duplicated. Quote original strings verbatim.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "directory": {
+          "description": "Any directory of the repository; by default the one you work in",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "How many results, 1 to 50; 8 by default",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "query": {
+          "description": "English words, a question or an identifier",
+          "type": "string"
+        },
+        "types": {
+          "default": [],
+          "description": "Only these types",
+          "items": {
+            "description": "The taught kinds of knowledge. The database keeps the word, so a new kind needs no migration.",
+            "enum": [
+              "decision",
+              "bugfix",
+              "discovery",
+              "convention",
+              "preference",
+              "lesson",
+              "constraint",
+              "summary"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "title": "SearchArgs",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "mem_get",
+    "description": "Read a memory whole, with its source and current revision. Two current revisions are a conflict: find out which one is right and settle it with `mem_revise`.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "history": {
+          "default": false,
+          "description": "List the earlier revisions too, without their texts",
+          "type": "boolean"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "GetArgs",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "mem_context",
+    "description": "What to know at the start: pinned memories, conflicts, constraints, preferences, conventions, the last summaries and decisions. Call it when the session did not begin with it.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "directory": {
+          "description": "Any directory of the repository; by default the one you work in",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_bytes": {
+          "description": "The size of the answer, 500 to 32000; 4000 by default",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "title": "ContextArgs",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "mem_save",
+    "description": "Save one new fact with its reason. Search first: it may be there and need a revision. English only: search matches words, so a record in another language is not found and gets duplicated. Quote original strings verbatim.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "description": "The fact, its reason and where it holds, up to 32 KiB",
+          "type": "string"
+        },
+        "directory": {
+          "description": "Any directory of the repository; by default the one you work in",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at": {
+          "description": "When it stops being true",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "description": "The file it is about, from the root of the repository",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pinned": {
+          "default": false,
+          "description": "Show it at the start of every session. Only for what everybody must know",
+          "type": "boolean"
+        },
+        "review_at": {
+          "description": "When to check that it still holds",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "description": "Where it holds; `project` by default",
+          "oneOf": [
+            {
+              "enum": [
+                "project"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "global",
+              "description": "Every project of the user",
+              "type": "string"
+            },
+            {
+              "const": "branch",
+              "description": "Only while this branch is checked out: for what may never be merged",
+              "type": "string"
+            },
+            {
+              "const": "session",
+              "description": "Only this session",
+              "type": "string"
+            }
+          ]
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "One line that says the fact itself, up to 200 characters",
+          "type": "string"
+        },
+        "topic_key": {
+          "description": "The lasting question it answers, such as `auth/token-storage`. One topic has one memory",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "description": "The taught kinds of knowledge. The database keeps the word, so a new kind needs no migration.",
+          "enum": [
+            "decision",
+            "bugfix",
+            "discovery",
+            "convention",
+            "preference",
+            "lesson",
+            "constraint",
+            "summary"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "title",
+        "content"
+      ],
+      "title": "SaveArgs",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "mem_revise",
+    "description": "Change a memory that is wrong or out of date, or settle a conflict. What you leave out stays as it is. English only: search matches words, so a record in another language is not found and gets duplicated. Quote original strings verbatim.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "clear": {
+          "description": "Fields to empty",
+          "items": {
+            "enum": [
+              "topic_key",
+              "review_at",
+              "expires_at",
+              "file",
+              "symbol"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "content": {
+          "description": "The whole new text, not an addition",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "directory": {
+          "description": "Any directory of the repository; by default the one you work in",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_revisions": {
+          "description": "The current revision that you have read. In a conflict all current ones; what you do not change is taken from\nthe first",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "expires_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "pinned": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "review_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "topic_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "description": "The taught kinds of knowledge. The database keeps the word, so a new kind needs no migration.",
+          "enum": [
+            "decision",
+            "bugfix",
+            "discovery",
+            "convention",
+            "preference",
+            "lesson",
+            "constraint",
+            "summary",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "expected_revisions"
+      ],
+      "title": "ReviseArgs",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "mem_summary",
+    "description": "Save the summary of this session for the one that continues the work: before it ends, and before the context is compacted. Calling it again replaces the summary. English only: search matches words, so a record in another language is not found and gets duplicated. Quote original strings verbatim.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "description": "The goal, what was done, what was found out, what is left and in which files",
+          "type": "string"
+        },
+        "directory": {
+          "description": "Any directory of the repository; by default the one you work in",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "One line that says what the session was about",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "content"
+      ],
+      "title": "SummaryArgs",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "mem_forget",
+    "description": "Erase a memory with all its revisions, for good and on every host. For what should never have been saved; revise what is merely out of date.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "expected_revisions": {
+          "description": "The current revision that you have read; in a conflict all current ones",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "expected_revisions"
+      ],
+      "title": "ForgetArgs",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  }
+]

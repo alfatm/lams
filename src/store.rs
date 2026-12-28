@@ -13,7 +13,7 @@ use sqlx::{Connection, PgConnection, PgTransaction};
 use uuid::Uuid;
 
 use crate::access::{Area, Caller, Level};
-use crate::memory::{Changes, Draft, Memory, Revision, Saved, Scope, Source};
+use crate::memory::{Changes, Draft, Memory, Revision, Saved, Scope, Source, Step};
 use crate::model::Model;
 use crate::project::{self, Place, Project};
 use crate::{Error, Result, gate, words};
@@ -244,6 +244,7 @@ impl Store {
         self.require(&mut tx, Area::of_memory(project), Level::Write).await?;
         let (scope, scope_key) = scope.columns();
         let home = Home { memory: saved.id, project, scope: scope.into(), scope_key: scope_key.map(str::to_owned) };
+        require_free_topic(&mut tx, &home, draft.topic_key.as_deref()).await?;
         insert_memory(&mut tx, &home, Utc::now()).await?;
         let new = New { id: saved.revision, parents: &[], created_at: Utc::now(), meaning };
         let digest = insert_revision(&mut tx, new, &home, &draft).await?;
@@ -289,6 +290,40 @@ impl Store {
         }
         let current: Vec<Revision> = rows.into_iter().map(Revision::from).collect();
         Ok(Memory { id, project_id, scope, scope_key, conflict: current.len() > 1, current })
+    }
+
+    /// Whether the database answers.
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Every revision without its text, the oldest first.
+    pub async fn history(&self, id: Uuid) -> Result<Vec<Step>> {
+        let current: Vec<Uuid> = self.get(id).await?.current.iter().map(|revision| revision.revision).collect();
+        let rows = sqlx::query_as::<_, (Uuid, String, String, DateTime<Utc>)>(
+            "SELECT id, title, author, created_at FROM revision WHERE memory_id = $1 ORDER BY created_at, id",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let links = sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT p.revision_id, p.parent_id FROM revision_parent p JOIN revision r ON r.id = p.revision_id \
+             WHERE r.memory_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let parents = |id: Uuid| links.iter().filter(move |link| link.0 == id).map(|link| link.1).collect();
+        let step = |(revision, title, author, created_at)| Step {
+            revision,
+            parents: parents(revision),
+            current: current.contains(&revision),
+            title,
+            author,
+            created_at,
+        };
+        Ok(rows.into_iter().map(step).collect())
     }
 
     /// Writes a new revision on top of the current ones, all of which the caller has read. The first one named
@@ -339,6 +374,9 @@ impl Store {
         let saved = Saved { id, revision: Uuid::now_v7() };
         let mut tx = self.pool.begin().await?;
         let home = self.lock_current(&mut tx, id, expected).await?;
+        if draft.topic_key != base.topic_key {
+            require_free_topic(&mut tx, &home, draft.topic_key.as_deref()).await?;
+        }
         let new = New { id: saved.revision, parents: expected, created_at: Utc::now(), meaning };
         let digest = insert_revision(&mut tx, new, &home, &draft).await?;
         let previous = expected.to_vec();
@@ -477,6 +515,27 @@ async fn insert_memory(tx: &mut PgTransaction<'_>, home: &Home, created_at: Date
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+/// One topic, one memory: an agent that has forgotten its note would write it again. Two saves at the same moment, or
+/// two hosts, can still give a topic two memories.
+async fn require_free_topic(tx: &mut PgTransaction<'_>, home: &Home, topic: Option<&str>) -> Result<()> {
+    let Some(topic) = topic else { return Ok(()) };
+    let holders = sqlx::query_as::<_, (Uuid, Uuid)>(
+        "SELECT m.id, r.id FROM memory m JOIN memory_head h ON h.memory_id = m.id JOIN revision r ON r.id = h.revision_id \
+         WHERE m.project_id IS NOT DISTINCT FROM $1 AND m.scope = $2 AND m.scope_key IS NOT DISTINCT FROM $3 \
+         AND m.id <> $4 AND r.topic_key = $5 AND (r.expires_at IS NULL OR r.expires_at > now()) ORDER BY m.id, r.id",
+    )
+    .bind(home.project)
+    .bind(&home.scope)
+    .bind(&home.scope_key)
+    .bind(home.memory)
+    .bind(topic)
+    .fetch_all(&mut **tx)
+    .await?;
+    let Some((id, _)) = holders.first().copied() else { return Ok(()) };
+    let current = holders.into_iter().filter(|holder| holder.0 == id).map(|holder| holder.1).collect();
+    Err(Error::TopicTaken { topic: topic.into(), id, current })
 }
 
 /// Leaves the tombstone. What waits in the quarantine about this memory goes too.

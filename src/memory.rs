@@ -1,12 +1,17 @@
 //! What a memory is, as callers send and receive it.
 
 use chrono::{DateTime, SubsecRound, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::project::Place;
+use crate::{Error, Result};
+
 /// The taught kinds of knowledge. The database keeps the word, so a new kind needs no migration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum Kind {
     Decision,
     Bugfix,
@@ -43,6 +48,11 @@ pub enum Scope {
 }
 
 impl Scope {
+    pub fn of_branch(place: &Place) -> Result<Self> {
+        let branch = place.branch.clone().ok_or_else(|| Error::invalid("scope", "no branch is checked out"))?;
+        Ok(Self::Branch(branch))
+    }
+
     /// The scope that a record names, if it is one and fits the rest of the record.
     pub(crate) fn named(scope: &str, key: Option<&str>, project: Option<Uuid>) -> Option<Self> {
         match (scope, key, project) {
@@ -107,7 +117,9 @@ pub struct Changes {
     pub clear: Vec<Clearable>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
 pub enum Clearable {
     TopicKey,
     ReviewAt,
@@ -191,6 +203,17 @@ impl From<Revision> for Draft {
             author: revision.author,
         }
     }
+}
+
+/// One revision in the history of a memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Step {
+    pub revision: Uuid,
+    pub parents: Vec<Uuid>,
+    pub current: bool,
+    pub title: String,
+    pub author: String,
+    pub created_at: DateTime<Utc>,
 }
 
 /// What a write answers with: the ids the next call needs.

@@ -44,6 +44,20 @@ pub struct Found {
     pub degraded: Option<String>,
 }
 
+/// The types a session starts with, the most binding first. The others are found when they are asked for.
+const OPENING: [Kind; 5] = [Kind::Constraint, Kind::Preference, Kind::Convention, Kind::Summary, Kind::Decision];
+/// Older ones tell of work that is long done.
+const SUMMARIES_MAX: usize = 3;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Context {
+    pub memories: Vec<Hit>,
+    /// How many more there are, at least, that did not fit. A search finds them.
+    pub omitted: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Hit {
     pub id: Uuid,
@@ -103,6 +117,14 @@ struct Viewer<'a> {
     global: bool,
 }
 
+struct Sight<'a> {
+    viewer: Viewer<'a>,
+    /// For the log, when the place was seen for the first time.
+    bound: Option<Event>,
+    /// Why the project's own memories are missing.
+    unread: Option<String>,
+}
+
 macro_rules! bind_viewer {
     ($query:expr, $viewer:expr) => {
         $query
@@ -127,28 +149,13 @@ impl Store {
         if query.text.trim().is_empty() {
             return Err(Error::invalid("query", "it is empty"));
         }
-        if let Some(session) = &query.session {
-            gate::check_scope(&Scope::Session(session.clone()))?;
-        }
         // Before the transaction: the model takes its time, and nobody should wait for it.
         let meaning = match &self.model {
             Ok(model) => model.embed_query(&query.text).await.map_err(|error| error.to_string()),
             Err(reason) => Err(reason.clone()),
         };
         let mut tx = self.pool.begin().await?;
-        let (Project { id: project, .. }, bound) = self.project_of(&mut tx, place).await?;
-        let global = self.is_allowed(&mut tx, Area::Global, Level::Read).await?;
-        let own = self.is_allowed(&mut tx, Area::Project(project), Level::Read).await?;
-        if !global {
-            self.require(&mut tx, Area::Project(project), Level::Read).await?;
-        }
-        let viewer = Viewer {
-            project: own.then_some(project),
-            branch: place.branch.as_deref(),
-            session: query.session.as_deref(),
-            kinds: (!query.kinds.is_empty()).then(|| query.kinds.iter().map(|kind| kind.as_str()).collect()),
-            global,
-        };
+        let Sight { viewer, bound, unread } = self.sight(&mut tx, place, query).await?;
         let total = bind_viewer!(sqlx::query_scalar::<_, i64>(visible!("count(*)", "", "")), viewer)
             .fetch_one(&mut *tx)
             .await?;
@@ -168,17 +175,96 @@ impl Store {
             }
             Err(reason) => Some(format!("searched by words only, not by meaning: {reason}")),
         };
-        let unread = (!own).then(|| format!("global memories only: there is no grant to read the project {project}"));
         let degraded = [unread, degraded].into_iter().flatten().reduce(|all, next| format!("{all}; {next}"));
         let merged = merge(&lanes, query.limit.min(LIMIT_MAX));
         let words: Vec<&str> = stems.iter().map(|(word, _)| word.as_str()).collect();
         let results = hits(&mut tx, &viewer, &merged.best, &words).await?;
-        // The place may be a new one. Whoever may not read its project leaves no trace of it.
-        if own {
+        self.leave(tx, &viewer, bound).await?;
+        Ok(Found { weak: merged.weak && !results.is_empty(), results, degraded })
+    }
+
+    /// What a session should know from the start: pinned memories, unsettled conflicts, what is due for a check, and the
+    /// rules, decisions and summaries of the project, the newest first, as many as fit into `max_bytes` of JSON.
+    pub async fn context(&self, place: &Place, session: Option<&str>, max_bytes: usize) -> Result<Context> {
+        let context = self.try_context(place, session, max_bytes).await;
+        match context {
+            Ok(context) => Ok(context),
+            Err(error) => Err(self.refused(Event::new("context"), error).await),
+        }
+    }
+
+    async fn try_context(&self, place: &Place, session: Option<&str>, max_bytes: usize) -> Result<Context> {
+        let query = Query { session: session.map(str::to_owned), ..Query::default() };
+        let mut tx = self.pool.begin().await?;
+        let Sight { viewer, bound, unread } = self.sight(&mut tx, place, &query).await?;
+        let conflicts =
+            sqlx::query_scalar::<_, Uuid>("SELECT memory_id FROM memory_head GROUP BY memory_id HAVING count(*) > 1")
+                .fetch_all(&mut *tx)
+                .await?;
+        let rows = bind_viewer!(
+            sqlx::query_as::<_, HitRow>(visible!(
+                "m.id, r.id AS revision, r.type AS kind, r.title, left(r.content, 1000) AS content, m.scope, \
+                 r.topic_key, r.source ->> 'file' AS file, r.author, r.created_at, r.pinned, \
+                 coalesce(r.review_at <= now(), false) AS review_due, m.id = ANY($6) AS conflict",
+                "",
+                "AND (r.pinned OR m.id = ANY($6) OR r.type = ANY($7) OR r.review_at <= now()) \
+                 ORDER BY (r.pinned OR m.id = ANY($6)) DESC, array_position($7, r.type), r.created_at DESC LIMIT $8"
+            )),
+            viewer
+        )
+        .bind(&conflicts)
+        .bind(OPENING.map(|kind| kind.as_str()))
+        .bind(LANE_MAX)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut context = Context { degraded: unread, ..Context::default() };
+        let mut left = max_bytes;
+        let mut summaries = 0;
+        for row in rows {
+            let is_summary = row.kind == Kind::Summary.as_str();
+            summaries += usize::from(is_summary);
+            let hit = row.into_hit(&[]);
+            let size = serde_json::to_string(&hit).map_or(usize::MAX, |json| json.len() + 1);
+            if size > left || (is_summary && summaries > SUMMARIES_MAX && !hit.pinned) {
+                context.omitted += 1;
+                continue;
+            }
+            left -= size;
+            context.memories.push(hit);
+        }
+        self.leave(tx, &viewer, bound).await?;
+        Ok(context)
+    }
+
+    /// Who looks from where, before anything is read.
+    async fn sight<'a>(&self, tx: &mut PgTransaction<'_>, place: &'a Place, query: &'a Query) -> Result<Sight<'a>> {
+        if let Some(session) = &query.session {
+            gate::check_scope(&Scope::Session(session.clone()))?;
+        }
+        let (Project { id: project, .. }, bound) = self.project_of(tx, place).await?;
+        let global = self.is_allowed(tx, Area::Global, Level::Read).await?;
+        let own = self.is_allowed(tx, Area::Project(project), Level::Read).await?;
+        if !global {
+            self.require(tx, Area::Project(project), Level::Read).await?;
+        }
+        let viewer = Viewer {
+            project: own.then_some(project),
+            branch: place.branch.as_deref(),
+            session: query.session.as_deref(),
+            kinds: (!query.kinds.is_empty()).then(|| query.kinds.iter().map(|kind| kind.as_str()).collect()),
+            global,
+        };
+        let unread = (!own).then(|| format!("global memories only: there is no grant to read the project {project}"));
+        Ok(Sight { viewer, bound, unread })
+    }
+
+    /// The place may be a new one. Whoever may not read its project leaves no trace of it.
+    async fn leave(&self, mut tx: PgTransaction<'_>, viewer: &Viewer<'_>, bound: Option<Event>) -> Result<()> {
+        if viewer.project.is_some() {
             self.record_all(&mut tx, bound).await?;
             tx.commit().await?;
         }
-        Ok(Found { weak: merged.weak && !results.is_empty(), results, degraded })
+        Ok(())
     }
 
     /// Gives a meaning to the revisions that have none for the present model.

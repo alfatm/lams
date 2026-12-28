@@ -37,6 +37,12 @@ pub enum Error {
          not a command. Rephrase it, or put the quoted words in double quotes or backticks. Nothing was saved"
     )]
     InjectionFound { field: &'static str, marker: &'static str },
+    #[error(
+        "the topic {topic} already has the memory {id} in this scope. Read it and revise it on its current revision, so \
+         that there is one answer to one question; if yours is about something else, use another topic_key. Nothing was \
+         saved"
+    )]
+    TopicTaken { topic: String, id: Uuid, current: Vec<Uuid> },
     #[error("invalid {field}: {reason}")]
     Invalid { field: &'static str, reason: String },
     #[error("cannot read the repository at {path}: {reason}")]
@@ -138,6 +144,7 @@ impl Error {
             Self::NotEnglish { .. } => "not_english",
             Self::SecretFound { .. } => "secret_found",
             Self::InjectionFound { .. } => "injection_found",
+            Self::TopicTaken { .. } => "topic_taken",
             Self::Invalid { .. } => "invalid",
             Self::RepositoryUnreadable { .. } => "repository_unreadable",
             Self::ProjectUnresolved { .. } => "project_unresolved",
@@ -164,6 +171,10 @@ impl Error {
         match self {
             Self::RevisionConflict { expected, current } => {
                 error["expected_revisions"] = json!(expected);
+                error["current_revisions"] = json!(current);
+            }
+            Self::TopicTaken { id, current, .. } => {
+                error["id"] = json!(id);
                 error["current_revisions"] = json!(current);
             }
             Self::NotEnglish { field }

@@ -29,8 +29,8 @@ part of the contract:
 
 | Where | Text |
 |---|---|
-| MCP server instructions and the skill (to come) | Memory is kept in English. Search matches words, so the same fact saved in two languages becomes two records that never meet: duplicates and contradictions between them go unnoticed, and an English query may miss the other one. Other agents and hosts read this memory too. Write and search in English whatever language you speak with the user. Keep identifiers, paths, error messages and quoted UI text exactly as they are: they are searched literally. |
-| Descriptions of the save, revise and search tools (to come) | English only: search matches words, so a record in another language is not found and gets duplicated. Quote original strings verbatim. |
+| MCP server instructions | Memory is kept in English. Search matches words, so the same fact saved in two languages becomes two records that never meet: duplicates and contradictions between them go unnoticed, and an English query may miss the other one. Other agents and hosts read this memory too. Write and search in English whatever language you speak with the user. Keep identifiers, paths, error messages and quoted UI text exactly as they are: they are searched literally. |
+| Descriptions of the tools that save, revise, summarize and search | English only: search matches words, so a record in another language is not found and gets duplicated. Quote original strings verbatim. |
 | The `not_english` error | in the answer itself |
 
 ## Search by words and by meaning, added up
@@ -111,6 +111,33 @@ id stays in the audit.
 
 A change names the revision its author has read, and becomes its child. Two revisions written apart both stay current
 until somebody chooses. Clocks of different hosts disagree, so time never decides.
+
+## One topic has one memory
+
+An agent that has forgotten its note writes it again. So a second memory for the same topic key and scope is refused, and
+the answer names the first with its current revision.
+
+- **Rejected:** replacing the text silently, as Leteo does. The agent has not read what it would overwrite.
+- **Limit:** two saves at the same moment, or on two hosts, can still give a topic two memories.
+
+## Agents get seven tools
+
+Every tool description is read in every session, so there are only those for daily work. What changes rights, bindings or
+whole databases stays in the command line.
+
+- **`mem_summary` instead of a session with a start and an end:** many agents never report an end, and a session left
+  open says nothing. A summary is an ordinary memory with a topic of its session.
+- **No relations between memories:** the history, the conflicts and the topics tell what replaced what. Other links wait
+  until somebody needs them.
+- A refusal is an answer of the tool, not a protocol error: the agent has to read it.
+- The names, schemas and texts are fixed by a test, because every installed agent depends on them.
+
+## HTTP is for this host only, and always with a token
+
+- **Any program can reach a loopback port**, also one of another user. Hence nobody is the owner there.
+- **No sessions:** every request is signed in by itself, so that a revocation counts at once. **Cost:** the client has to
+  name its session.
+- **Other hosts** will come in through the synchronization over TLS, not through this port.
 
 ## The id of a project is computed from its remote
 

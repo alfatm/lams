@@ -2,8 +2,8 @@
 
 Local-first Agent Memory Server: what coding agents learn about a project, kept on your own machine.
 
-Work in progress. Today it is a command line that saves, finds, revises and forgets memories. There is no MCP server
-and no synchronization yet. **Do not store secrets in it**: the filter knows common shapes only.
+Work in progress. Agents reach it over MCP, programs over HTTP, and you by the command line. There is no synchronization
+between hosts yet. **Do not store secrets in it**: the filter knows common shapes only.
 
 ## Install
 
@@ -52,6 +52,58 @@ exit code is 1 on an error. Only `--help` and `--version` print plain text.
 
 `forget` removes the text from the database's answers at once. Its bytes can stay in the data files until pgrust reuses
 the space, and in the write-ahead log and in backups made earlier.
+
+A topic (`--topic-key auth/token-storage`) stands for one lasting question and has one memory in its scope. Saving a
+second one is refused with `topic_taken` and the id of the first: revise that.
+
+### Agents
+
+`lams mcp` serves one agent over its standard streams, in the directory it is started in. Give each agent a principal, so
+that you see who wrote what and can shut it out:
+
+```sh
+lams principal add claude                      # put the token into ~/.config/lams/tokens/claude
+lams principal grant claude --all --level write
+lams --as claude mcp                           # the command for the settings of the agent
+```
+
+| Tool | Does |
+|---|---|
+| `mem_context` | what to know at the start: pinned memories, conflicts, constraints, preferences, conventions, the last three summaries, decisions and what is due for a check, within `max_bytes` |
+| `mem_search`, `mem_get` | find snippets, read a memory whole or with its history |
+| `mem_save`, `mem_revise` | write a new fact, change one on the revision that was read |
+| `mem_summary` | hand the session over to the next one; calling it again replaces the summary |
+| `mem_forget` | erase for good |
+
+Everything else stays with you and the command line. An agent starts without the database too: its calls answer
+`database_unavailable` until the database is back.
+
+### HTTP
+
+`lams serve` listens on `127.0.0.1:5443` for the programs of this host. It accepts loopback addresses only, because
+tokens are sent in the clear.
+
+| Request | Does |
+|---|---|
+| `POST /v1/<tool>` | calls a tool above with a JSON object of its arguments |
+| `GET /v1/tools` | lists the tools with the schemas of their arguments |
+| `POST /mcp` | MCP (streamable HTTP, without sessions) |
+| `GET /health` | says whether the database answers; needs no token |
+
+- Every request needs `Authorization: Bearer <token>`. Nobody is the owner here.
+- `directory` is required where a tool takes it, as an absolute path on this host.
+- The header `Lams-Session` names the session. Without it there are no summaries and no memories of a session.
+- The body is the same JSON envelope as on the command line, and the status follows its error: 400 for what to correct,
+  401, 403, 404, 409 for conflicts and unclear projects, 410 for a forgotten memory, 503 without the database.
+
+### Settings
+
+| File in `~/.config/lams` | Holds |
+|---|---|
+| `config.json` | `{"database_url": "postgres://…"}`, used without `--database-url` and `LAMS_DATABASE_URL` |
+| `tokens/<name>` | the token of the principal that `--as <name>` stands for |
+
+Files that other users can read are refused (`chmod 600`). `LAMS_CONFIG_DIR` moves the directory.
 
 ### Search
 

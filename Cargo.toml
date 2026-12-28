@@ -10,17 +10,20 @@ keywords = ["agent", "memory", "local-first", "llm", "server"]
 categories = ["database"]
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false }
 regex = "1"
+rmcp = { version = "3", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server", "tower", "schemars"] }
+schemars = { version = "1", features = ["chrono04", "uuid1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.3"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
 thiserror = "2"
 tokenizers = { version = "1", default-features = false, features = ["wordpiece", "normalizers", "convert"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "process", "signal", "time"] }
 tract-onnx = "0.23"
 ureq = "3"
 uuid = { version = "1.18", features = ["v4", "v5", "v7", "serde"] }

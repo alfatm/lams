@@ -1,21 +1,24 @@
 use std::env::VarError;
 use std::io::Read;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::str::FromStr;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use lams::access::{Area, Caller, Level};
+use lams::access::{Area, Level};
 use lams::archive::Archive;
+use lams::config::{self, Access, Config};
 use lams::error::without_secrets;
 use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
-use lams::model::{self, Model};
+use lams::model;
 use lams::project::Place;
 use lams::store::quarantine::Rewording;
 use lams::store::search::{LIMIT_MAX, Query};
 use lams::store::{Binding, Store};
-use lams::{Error, Result, engram, gate};
+use lams::tools::{Tools, envelope};
+use lams::{Error, Result, engram, http, mcp};
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use uuid::Uuid;
@@ -24,6 +27,14 @@ use uuid::Uuid;
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    #[command(flatten)]
+    settings: Settings,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Settings {
     /// Where pgrust listens: postgres://user:password@host:port/database
     #[arg(long, env = "LAMS_DATABASE_URL", hide_env_values = true, global = true)]
     database_url: Option<String>,
@@ -33,8 +44,9 @@ struct Cli {
     /// Who writes it. A token has a name of its own
     #[arg(long, env = "LAMS_AUTHOR", default_value = "cli", global = true)]
     author: String,
-    #[command(subcommand)]
-    command: Command,
+    /// Act as this principal, with the token in `tokens/<name>` of the configuration directory
+    #[arg(long = "as", value_name = "NAME", global = true)]
+    principal: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -61,8 +73,26 @@ enum Command {
     /// Who changed what
     #[command(subcommand)]
     Audit(AuditCommand),
+    /// Show what a session should know at its start
+    Context {
+        #[arg(long, default_value_t = 4000, value_parser = clap::value_parser!(u16).range(500..=32_000))]
+        max_bytes: u16,
+    },
+    /// Serve one agent over the standard streams (MCP)
+    Mcp,
+    /// Serve the programs of this host over HTTP: REST and MCP. Every request brings the token of a principal
+    Serve {
+        /// A loopback address: the tokens are sent in the clear
+        #[arg(long, default_value = "127.0.0.1:5443")]
+        listen: SocketAddr,
+    },
     /// Show a memory with its current revision
-    Get { id: Uuid },
+    Get {
+        id: Uuid,
+        /// List the earlier revisions too
+        #[arg(long)]
+        history: bool,
+    },
     /// Write a new revision of a memory
     Revise(ReviseArgs),
     /// Erase the text of a memory for good
@@ -313,44 +343,49 @@ async fn main() -> ExitCode {
         Err(asked) if !asked.use_stderr() => asked.exit(),
         parsed => parsed.map_err(|error| Error::invalid("arguments", without_secrets(&error.to_string()))),
     };
+    // What this door says on the standard output must be MCP and nothing else.
+    let serves_mcp = cli.as_ref().is_ok_and(|cli| matches!(cli.command, Command::Mcp));
     let result = match cli {
         Ok(cli) => run(cli).await,
         Err(error) => Err(error),
     };
-    let (answer, code) = match result {
-        Ok(data) => (json!({ "ok": true, "data": data }), ExitCode::SUCCESS),
-        Err(error) => (error.to_json(), ExitCode::FAILURE),
-    };
-    println!("{answer}");
-    code
-}
-
-/// With the model, for the commands that read or write meanings: loading it takes a moment.
-async fn with_model(store: Store) -> Store {
-    let directory = model::directory().map_err(|error| error.to_string());
-    let model = directory.and_then(|directory| Model::load(&directory));
-    store.with_model(model)
-}
-
-/// As the principal of `LAMS_TOKEN` when it is set. It is no flag: other users see the arguments of a process.
-async fn open(options: PgConnectOptions, author: &str) -> Result<Store> {
-    let store = Store::open(options).await?;
-    match std::env::var("LAMS_TOKEN") {
-        Ok(token) => store.sign_in(&token).await,
-        Err(VarError::NotPresent) => {
-            gate::check_name(author)?;
-            Ok(store.acting_as(Caller::Owner { name: author.into() }))
-        }
-        Err(VarError::NotUnicode(_)) => Err(Error::TokenRefused),
+    let answer = envelope(&result);
+    if serves_mcp {
+        eprintln!("{answer}");
+    } else {
+        println!("{answer}");
     }
+    if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// As the principal of `--as` or `LAMS_TOKEN`, otherwise as the owner. The token itself is no argument: other users see
+/// those of a process.
+fn access(settings: &Settings) -> Result<Access> {
+    let token = match (&settings.principal, std::env::var("LAMS_TOKEN")) {
+        (Some(principal), _) => Some(config::token(&config::directory()?, principal)?),
+        (None, Ok(token)) => Some(token),
+        (None, Err(VarError::NotPresent)) => None,
+        (None, Err(VarError::NotUnicode(_))) => return Err(Error::TokenRefused),
+    };
+    Ok(Access { options: options(settings)?, token, author: settings.author.clone() })
+}
+
+fn options(settings: &Settings) -> Result<PgConnectOptions> {
+    let configured = match settings.database_url {
+        Some(_) => None,
+        None => Config::read(&config::directory()?)?.database_url,
+    };
+    config::connect_options(settings.database_url.as_deref().or(configured.as_deref()))
 }
 
 async fn run(cli: Cli) -> Result<Value> {
-    let options = || connect_options(cli.database_url.as_deref());
-    let author = cli.author.as_str();
-    let open = async || open(options()?, author).await;
-    let directory = cli.directory.as_path();
-    match cli.command {
+    let Cli { settings, command } = cli;
+    let options = || options(&settings);
+    let author = settings.author.as_str();
+    let open = async || access(&settings)?.open().await;
+    let open_with_model = async || access(&settings)?.open_with_model().await;
+    let directory = settings.directory.as_path();
+    match command {
         Command::Init => {
             Store::init(&options()?).await?;
             Ok(json!({ "initialized": true }))
@@ -375,21 +410,46 @@ async fn run(cli: Cli) -> Result<Value> {
             };
             Ok(json!({ "project": project, "remote": place.remote, "path": place.path }))
         }
-        Command::Save(args) => save(&with_model(open().await?).await, directory, author, args).await,
-        Command::Get { id } => Ok(json!(open().await?.get(id).await?)),
+        Command::Save(args) => save(&open_with_model().await?, directory, author, args).await,
+        Command::Get { id, history } => {
+            let store = open().await?;
+            let mut memory = json!(store.get(id).await?);
+            if history {
+                memory["history"] = json!(store.history(id).await?);
+            }
+            Ok(memory)
+        }
+        Command::Context { max_bytes } => {
+            let place = Place::of(directory).await?;
+            Ok(json!(open().await?.context(&place, None, max_bytes.into()).await?))
+        }
+        Command::Mcp => {
+            let session = std::env::var("LAMS_SESSION").unwrap_or_else(|_| Uuid::now_v7().to_string());
+            let tools = Tools::new(access(&settings)?, Some(directory.to_owned()), Some(session));
+            mcp::Server::new(Some(Arc::new(tools))).serve_stdio().await?;
+            Ok(json!({ "served": true }))
+        }
+        Command::Serve { listen } => {
+            // A token here would seem to stand in for those of the clients.
+            if settings.principal.is_some() || std::env::var_os("LAMS_TOKEN").is_some() {
+                return Err(Error::invalid("token", "the server needs none, its clients bring theirs"));
+            }
+            http::serve(listen, access(&settings)?).await?;
+            Ok(json!({ "served": true }))
+        }
         Command::Search(args) => {
-            let store = with_model(open().await?).await;
+            let store = open_with_model().await?;
             let query = Query { text: args.query, limit: args.limit.into(), kinds: args.kinds, session: args.session };
             Ok(json!(store.search(&Place::of(directory).await?, &query).await?))
         }
-        Command::Reindex => Ok(json!(with_model(open().await?).await.reindex().await?)),
+        Command::Reindex => Ok(json!(open_with_model().await?.reindex().await?)),
         Command::Model(ModelCommand::Install { from }) => {
             let directory = model::directory()?;
             model::install(&directory, from.as_deref())?;
             Ok(json!({ "model": model::ID, "directory": directory }))
         }
         Command::Revise(args) => {
-            let store = with_model(open().await?).await;
+            let store = open_with_model().await?;
             let place = Place::of(directory).await?;
             let changes = Changes {
                 kind: args.kind,
@@ -467,10 +527,7 @@ async fn save(store: &Store, directory: &Path, author: &str, args: SaveArgs) -> 
     let scope = match args.scope {
         ScopeName::Global => Scope::Global,
         ScopeName::Project => Scope::Project,
-        ScopeName::Branch => {
-            let branch = place.branch.clone();
-            Scope::Branch(branch.ok_or_else(|| Error::invalid("scope", "no branch is checked out"))?)
-        }
+        ScopeName::Branch => Scope::of_branch(&place)?,
         ScopeName::Session => {
             let session = args.source.session.clone();
             Scope::Session(session.ok_or_else(|| Error::invalid("session", "the session scope needs --session"))?)
@@ -505,10 +562,4 @@ fn text(argument: String) -> Result<String> {
         .read_to_string(&mut text)
         .map_err(|error| Error::invalid("content", format!("the standard input: {error}")))?;
     Ok(text)
-}
-
-fn connect_options(url: Option<&str>) -> Result<PgConnectOptions> {
-    let url = url.ok_or_else(|| Error::invalid("database_url", "set LAMS_DATABASE_URL or pass --database-url"))?;
-    // The reason stays out: it may quote the password.
-    PgConnectOptions::from_str(url).map_err(|_| Error::invalid("database_url", "it is not a postgres:// URL"))
 }

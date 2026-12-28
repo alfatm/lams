@@ -1,6 +1,7 @@
 //! What the tests against a real pgrust share.
 #![allow(dead_code, reason = "each test file uses its own part")]
 
+use std::process::Command;
 use std::str::FromStr;
 
 use lams::Result;
@@ -38,7 +39,7 @@ pub fn draft(title: &str) -> Draft {
         kind: Kind::Decision.as_str().into(),
         title: title.into(),
         content: "Keep the token in the keyring".into(),
-        topic_key: Some("auth/token".into()),
+        topic_key: Some(format!("auth/{title}")),
         pinned: false,
         review_at: None,
         expires_at: "2030-01-01T00:00:00Z".parse().ok(),
@@ -72,4 +73,17 @@ impl Embed for Letters {
         }
         Ok(meaning)
     }
+}
+
+pub fn url(options: &PgConnectOptions) -> String {
+    let database = options.get_database().unwrap();
+    format!("postgres://postgres@{}:{}/{database}", options.get_host(), options.get_port())
+}
+
+pub fn repository(origin: &str) -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    for args in [&["init", "-q", "-b", "main"][..], &["remote", "add", "origin", origin]] {
+        assert!(Command::new("git").arg("-C").arg(directory.path()).args(args).status().unwrap().success());
+    }
+    directory
 }

@@ -73,6 +73,14 @@ async fn whole_life(store: &Store) {
     assert_eq!(revised.expires_at, None);
     assert_eq!(revised.source.file.as_deref(), Some("src/auth.rs"));
 
+    let taken = store.save(&cloned, &Scope::Branch("main".into()), &draft("One")).await.unwrap_err();
+    assert!(matches!(taken, Error::TopicTaken { id, current, .. } if id == first.id && current == [second.revision]));
+    let steps = store.history(first.id).await.unwrap();
+    assert_eq!(steps.iter().map(|step| step.current).collect::<Vec<_>>(), [false, true]);
+    assert_eq!(steps[1].parents, [first.revision]);
+    let on_main = Place { branch: Some("main".into()), ..cloned.clone() };
+    assert_eq!(store.context(&on_main, None, 4000).await.unwrap().memories[0].id, first.id);
+
     let word = format!("lantern{}", run.simple());
     let marked = store.save(&cloned, &Scope::Project, &draft(&word)).await.unwrap();
     assert_eq!(search(store, &cloned, &word).await.results[0].id, marked.id);
@@ -174,7 +182,7 @@ async fn a_search_shows_only_what_its_place_may_see() {
 #[tokio::test]
 async fn a_search_reads_the_current_revision_and_marks_what_needs_care() {
     let (options, store) = database().await;
-    let due = Draft { review_at: "2020-01-01T00:00:00Z".parse().ok(), ..draft("Use the lantern") };
+    let due = Draft { review_at: "2020-01-01T00:00:00Z".parse().ok(), topic_key: None, ..draft("Use the lantern") };
     let saved = store.save(&nowhere(), &Scope::Global, &due).await.unwrap();
     let revised = retitle(&store, saved.id, saved.revision, "Use the candle").await.unwrap();
     let place = remote("host/acme/api");
@@ -547,7 +555,7 @@ async fn a_save_and_a_bind_on_first_sight_do_not_deadlock() {
             1 => Binding::New("New".into()),
             _ => Binding::Remote,
         };
-        let here = draft("Here");
+        let here = Draft { topic_key: None, ..draft("Here") };
         let (saved, bound) = tokio::join!(store.save(&place, &Scope::Project, &here), store.bind(&place, binding));
         if let Err(error) = bound {
             assert_eq!(error.code(), "project_bound");

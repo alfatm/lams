@@ -1,0 +1,128 @@
+//! Where the settings of this user are, and how a door opens the store with them.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::PgConnectOptions;
+
+use crate::access::Caller;
+use crate::model::{self, Model};
+use crate::store::Store;
+use crate::{Error, Result, gate};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub database_url: Option<String>,
+}
+
+/// `LAMS_CONFIG_DIR`, or the user's configuration directory.
+pub fn directory() -> Result<PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let config = || set("XDG_CONFIG_HOME").or_else(|| Some(set("HOME")?.join(".config")));
+    set("LAMS_CONFIG_DIR")
+        .or_else(|| Some(config()?.join("lams")))
+        .ok_or_else(|| Error::invalid("config", "set LAMS_CONFIG_DIR, there is no HOME"))
+}
+
+impl Config {
+    /// An absent file is an empty one.
+    pub fn read(directory: &Path) -> Result<Self> {
+        let path = directory.join("config.json");
+        let Some(text) = private_file(&path)? else { return Ok(Self::default()) };
+        // The reason stays out: it may quote the password.
+        serde_json::from_str(&text).map_err(|_| invalid(&path, "it is not {\"database_url\": \"postgres://…\"}"))
+    }
+}
+
+/// The token of a principal, kept apart from the settings of the agent: those are shared and committed.
+pub fn token(directory: &Path, principal: &str) -> Result<String> {
+    let path = token_path(directory, principal)?;
+    let token = private_file(&path)?;
+    token.ok_or_else(|| invalid(&path, "there is no such file; `lams principal add` makes a token"))
+}
+
+pub fn token_path(directory: &Path, principal: &str) -> Result<PathBuf> {
+    let plain = principal.chars().all(|letter| letter.is_ascii_alphanumeric() || "-_".contains(letter));
+    if principal.is_empty() || !plain {
+        return Err(Error::invalid("as", "the name of a token file has letters, digits, `-` and `_`"));
+    }
+    Ok(directory.join("tokens").join(principal))
+}
+
+/// Passwords and tokens are for one user. A file that others can read is refused, as SSH does with its keys.
+fn private_file(path: &Path) -> Result<Option<String>> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(invalid(path, &error.to_string())),
+    };
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(invalid(path, "others can read it; run `chmod 600` on it"));
+    }
+    std::fs::read_to_string(path).map(Some).map_err(|error| invalid(path, &error.to_string()))
+}
+
+fn invalid(path: &Path, reason: &str) -> Error {
+    Error::invalid("config", format!("{}: {reason}", path.display()))
+}
+
+/// How a door reaches the store: the address, and who asks.
+#[derive(Debug, Clone)]
+pub struct Access {
+    pub options: PgConnectOptions,
+    /// Without one it is the owner, under the name of `author`.
+    pub token: Option<String>,
+    pub author: String,
+}
+
+impl Access {
+    pub async fn open(&self) -> Result<Store> {
+        let store = Store::open(self.options.clone()).await?;
+        match &self.token {
+            Some(token) => store.sign_in(token).await,
+            None => {
+                gate::check_name(&self.author)?;
+                Ok(store.acting_as(Caller::Owner { name: self.author.clone() }))
+            }
+        }
+    }
+
+    /// With the model, for what reads or writes meanings: loading it takes a moment.
+    pub async fn open_with_model(&self) -> Result<Store> {
+        let store = self.open().await?;
+        let directory = model::directory().map_err(|error| error.to_string());
+        Ok(store.with_model(directory.and_then(|directory| Model::load(&directory))))
+    }
+}
+
+pub fn connect_options(url: Option<&str>) -> Result<PgConnectOptions> {
+    let missing = "set LAMS_DATABASE_URL, pass --database-url or write it to config.json";
+    let url = url.ok_or_else(|| Error::invalid("database_url", missing))?;
+    // The reason stays out: it may quote the password.
+    PgConnectOptions::from_str(url).map_err(|_| Error::invalid("database_url", "it is not a postgres:// URL"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_others_can_read_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(Config::read(directory.path()).unwrap(), Config::default());
+        let path = directory.path().join("config.json");
+        std::fs::write(&path, "{\"database_url\": \"postgres://u:hunter2@h/d\"}").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o640)).unwrap();
+        assert!(Config::read(directory.path()).unwrap_err().to_string().contains("chmod 600"));
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+        assert!(Config::read(directory.path()).unwrap().database_url.is_some());
+        std::fs::write(&path, "{\"database_url\": \"postgres://u:hunter2@h/d\", \"x\": \"hunter2\"}").unwrap();
+        assert!(!Config::read(directory.path()).unwrap_err().to_string().contains("hunter2"));
+        for name in ["../config", "", "a b"] {
+            assert_eq!(token(directory.path(), name).unwrap_err().code(), "invalid");
+        }
+    }
+}
