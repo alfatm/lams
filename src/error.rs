@@ -80,7 +80,7 @@ pub enum Error {
     DatabaseUnavailable(String),
     #[error("{name} is not allowed to do this: it needs {needs}")]
     Forbidden { name: String, needs: String },
-    #[error("the token in LAMS_TOKEN is unknown or revoked; ask the owner for a new one")]
+    #[error("the token is missing, unknown or revoked; ask the owner of the memory for a new one")]
     TokenRefused,
     #[error("the audit does not match: {0}. Do not trust these memories until it is clear who changed them")]
     AuditBroken(String),

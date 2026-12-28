@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgConnectOptions;
+use tokio::sync::OnceCell;
 
 use crate::access::Caller;
 use crate::model::{self, Model};
@@ -92,9 +93,43 @@ impl Access {
 
     /// With the model, for what reads or writes meanings: loading it takes a moment.
     pub async fn open_with_model(&self) -> Result<Store> {
-        let store = self.open().await?;
-        let directory = model::directory().map_err(|error| error.to_string());
-        Ok(store.with_model(directory.and_then(|directory| Model::load(&directory))))
+        Ok(with_model(self.open().await?))
+    }
+}
+
+fn with_model(store: Store) -> Store {
+    let directory = model::directory().map_err(|error| error.to_string());
+    store.with_model(directory.and_then(|directory| Model::load(&directory)))
+}
+
+/// Opened with the first call that needs it, and tried again until it succeeds: agents start without their memory too.
+#[derive(Debug)]
+pub struct LazyStore {
+    access: Access,
+    opened: OnceCell<Store>,
+}
+
+impl LazyStore {
+    pub fn new(access: Access) -> Self {
+        Self { access, opened: OnceCell::new() }
+    }
+
+    pub fn opened(store: Store, access: Access) -> Self {
+        Self { access, opened: OnceCell::new_with(Some(store)) }
+    }
+
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
+
+    pub async fn get(&self) -> Result<&Store> {
+        if let Some(store) = self.opened.get() {
+            return Ok(store);
+        }
+        // Everybody tries at once, or many callers would wait for one silent database in turn. Only the model, which is
+        // large, is loaded once.
+        let store = self.access.open().await?;
+        Ok(self.opened.get_or_init(async || with_model(store)).await)
     }
 }
 

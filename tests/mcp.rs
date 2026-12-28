@@ -98,6 +98,8 @@ async fn an_agent_saves_finds_revises_and_hands_over() {
     let first = agent.call("mem_summary", &json!({ "title": "Token storage", "content": "Half done" }));
     let second = agent.call("mem_summary", &json!({ "title": "Token storage", "content": "All done" }));
     assert_eq!(first["data"]["id"], second["data"]["id"]);
+    let repeated = agent.call("mem_summary", &json!({ "title": "Token storage", "content": "All done" }));
+    assert_eq!(repeated["data"], second["data"]);
     agent.stop();
 
     let mut next = Agent::start(&url(&options), directory.path(), None);
@@ -177,18 +179,29 @@ async fn a_context_is_bounded_and_begins_with_what_binds() {
     };
     let context = store.context(&place, None, 32_000).await.unwrap();
     let expected = ["Pinned", "Constraint", "Preference", "Summary 5", "Summary 4", "Summary 3", "Decision", "Due"];
-    assert_eq!((titles(&context), context.omitted), (expected.map(String::from).to_vec(), 2));
+    assert_eq!((titles(&context), context.omitted), (expected.map(String::from).to_vec(), 0));
 
     let small = store.context(&place, None, 900).await.unwrap();
     assert!(serde_json::to_string(&small.memories).unwrap().len() <= 900);
     assert_eq!(titles(&small)[0], "Pinned");
-    assert_eq!(small.memories.len() + small.omitted, 10);
+    assert_eq!(small.memories.len() + small.omitted, 8);
+
+    // However many summaries there are, they hide neither the decisions nor each other.
+    for n in 0..201 {
+        save(Scope::Project, Draft { pinned: n < 3, ..of(Kind::Summary, &format!("Session {n}")) }).await;
+    }
+    let crowded = titles(&store.context(&place, None, 32_000).await.unwrap());
+    for title in ["Session 0", "Session 200", "Session 198", "Decision", "Due"] {
+        assert!(crowded.contains(&title.to_owned()), "{title}: {crowded:?}");
+    }
+    assert!(!crowded.contains(&"Session 197".to_owned()));
 
     // However many newer memories there are, what binds is not crowded out.
     for n in 0..201 {
         save(Scope::Project, of(Kind::Decision, &format!("Later {n}"))).await;
     }
-    assert_eq!(titles(&store.context(&place, None, 32_000).await.unwrap())[..2], ["Pinned", "Constraint"]);
+    let binding = titles(&store.context(&place, None, 32_000).await.unwrap());
+    assert!(binding.contains(&"Pinned".to_owned()) && binding.contains(&"Constraint".to_owned()), "{binding:?}");
     let elsewhere = Place { branch: Some("other".into()), ..place.clone() };
     assert!(titles(&store.context(&elsewhere, None, 32_000).await.unwrap()).contains(&"Elsewhere".to_owned()));
 }

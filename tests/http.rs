@@ -2,7 +2,8 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 
 use common::{database, repository, url};
@@ -14,9 +15,24 @@ struct Server {
     address: String,
 }
 
+impl Server {
+    /// As systemd does.
+    fn terminate(&mut self) {
+        let pid = self.child.id().to_string();
+        assert!(Command::new("kill").arg(pid).status().unwrap().success());
+        for _ in 0..80 {
+            if self.child.try_wait().unwrap().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("the server does not end");
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
-        self.child.kill().unwrap();
+        _ = self.child.kill();
         self.child.wait().unwrap();
     }
 }
@@ -105,10 +121,14 @@ async fn every_request_is_signed_in_by_itself() {
 
 #[test]
 fn the_server_starts_without_the_database_and_only_on_loopback() {
-    let server = Server::start("postgres://nobody:hunter2@127.0.0.1:1/none");
+    let mut server = Server::start("postgres://nobody:hunter2@127.0.0.1:1/none");
     let (status, answer) = server.post("/v1/mem_get", Some("lams_x"), &[], &json!({}));
     assert_eq!((status, &answer["error"]["code"]), (503, &json!("database_unavailable")));
     assert!(!answer.to_string().contains("hunter2"));
+    let mut unfinished = TcpStream::connect(server.address.trim_start_matches("http://")).unwrap();
+    unfinished.write_all(b"POST /v1/mem_get HT").unwrap();
+    server.terminate();
+
     let open = ["serve", "--listen", "0.0.0.0:0", "--database-url", "postgres://x@127.0.0.1:1/x"];
     let refused = Command::new(env!("CARGO_BIN_EXE_lams")).args(open).output().unwrap();
     assert!(!refused.status.success());

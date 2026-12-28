@@ -118,7 +118,7 @@ An agent that has forgotten its note writes it again. So a second memory for the
 the answer names the first with its current revision.
 
 - **Rejected:** replacing the text silently, as Leteo does. The agent has not read what it would overwrite.
-- **Limit:** two saves at the same moment, or on two hosts, can still give a topic two memories.
+- **Limit:** two hosts can still give a topic two memories. So does moving them in an import.
 
 ## Agents get seven tools
 
@@ -137,6 +137,7 @@ whole databases stays in the command line.
 - **Any program can reach a loopback port**, also one of another user. Hence nobody is the owner there.
 - **No sessions:** every request is signed in by itself, so that a revocation counts at once. **Cost:** the client has to
   name its session.
+- **Cost:** a caller with a token learns from the answers whether a directory exists on this host.
 - **Other hosts** will come in through the synchronization over TLS, not through this port.
 
 ## The id of a project is computed from its remote

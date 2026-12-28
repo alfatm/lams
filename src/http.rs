@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
@@ -16,40 +17,32 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::OnceCell;
 
-use crate::config::Access;
+use crate::config::{Access, LazyStore};
 use crate::error::without_secrets;
-use crate::store::Store;
 use crate::tools::{Tools, envelope, list};
 use crate::{Error, Result, mcp};
 
 /// The largest memory, even with every letter escaped.
 const BODY_MAX: usize = 256 * 1024;
 
-#[derive(Debug)]
-struct Door {
-    access: Access,
-    /// Opened with the first request that needs it: the server may start before its database.
-    store: OnceCell<Store>,
+/// How long requests may take after the process was asked to end.
+const LAST_REQUESTS: Duration = Duration::from_secs(5);
+
+/// Nobody is the owner here: any program of this host can reach the port, also one of another user.
+async fn sign_in(store: &LazyStore, headers: &HeaderMap) -> Result<Tools> {
+    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let (scheme, token) =
+        header(AUTHORIZATION.as_str()).and_then(|value| value.split_once(' ')).ok_or(Error::TokenRefused)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(Error::TokenRefused);
+    }
+    let signed_in = store.get().await?.clone().sign_in(token.trim()).await?;
+    let own = LazyStore::opened(signed_in, store.access().clone());
+    Ok(Tools::new(own, None, header("lams-session").map(str::to_owned)))
 }
 
-impl Door {
-    async fn store(&self) -> Result<&Store> {
-        self.store.get_or_try_init(|| self.access.open_with_model()).await
-    }
-
-    /// Nobody is the owner here: any program of this host can reach the port, also one of another user.
-    async fn sign_in(&self, headers: &HeaderMap) -> Result<Tools> {
-        let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
-        let token = header(AUTHORIZATION.as_str()).and_then(|value| value.strip_prefix("Bearer "));
-        let token = token.ok_or(Error::TokenRefused)?;
-        let store = self.store().await?.clone().sign_in(token).await?;
-        Ok(Tools::signed_in(self.access.clone(), store, header("lams-session").map(str::to_owned)))
-    }
-}
-
-/// Until the process is asked to end; what has begun is finished.
+/// Until the process is asked to end; what has begun may finish.
 pub async fn serve(address: SocketAddr, access: Access) -> Result<()> {
     if !address.ip().is_loopback() {
         return Err(Error::invalid("listen", "it is not a loopback address, and the tokens are sent in the clear"));
@@ -58,22 +51,31 @@ pub async fn serve(address: SocketAddr, access: Access) -> Result<()> {
     let listener = TcpListener::bind(address).await.map_err(failed)?;
     let mut terminated = signal(SignalKind::terminate()).map_err(failed)?;
     eprintln!("{}", json!({ "listening": listener.local_addr().map_err(failed)? }));
-    let ended = async move {
+    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    let router = router(address, Arc::new(LazyStore::new(access)));
+    let serving = axum::serve(listener, router).with_graceful_shutdown(async { _ = ended.await });
+    let asked_to_end = async move {
         tokio::select! {
             _ = terminated.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
         }
+        _ = end.send(());
+        // A client that never finishes its request must not keep the process alive.
+        tokio::time::sleep(LAST_REQUESTS).await;
     };
-    let door = Arc::new(Door { access, store: OnceCell::new() });
-    axum::serve(listener, router(door)).with_graceful_shutdown(ended).await.map_err(failed)
+    tokio::select! {
+        served = serving => served.map_err(failed),
+        () = asked_to_end => Ok(()),
+    }
 }
 
-fn router(door: Arc<Door>) -> Router {
+fn router(address: SocketAddr, store: Arc<LazyStore>) -> Router {
     // Without sessions: a revoked token must stop working at once, not when its session ends.
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_max_request_body_bytes(BODY_MAX)
+        .with_allowed_hosts(["localhost".to_owned(), address.ip().to_string()])
         .enforce_origin_validation();
     let mcp =
         StreamableHttpService::new(|| Ok(mcp::Server::new(None)), Arc::new(NeverSessionManager::default()), config);
@@ -81,18 +83,18 @@ fn router(door: Arc<Door>) -> Router {
         .route("/v1/tools", get(async || answer(&Ok(json!(list())))))
         .route("/v1/{tool}", post(call))
         .route_service("/mcp", mcp)
-        .layer(from_fn_with_state(door.clone(), signed_in))
+        .layer(from_fn_with_state(store.clone(), signed_in))
         .route("/health", get(health))
         .fallback(async || {
             let nothing = answer(&Err(Error::invalid("path", "there is nothing here")));
             (StatusCode::NOT_FOUND, nothing).into_response()
         })
         .layer(DefaultBodyLimit::max(BODY_MAX))
-        .with_state(door)
+        .with_state(store)
 }
 
-async fn signed_in(State(door): State<Arc<Door>>, mut request: Request, next: Next) -> Response {
-    match door.sign_in(request.headers()).await {
+async fn signed_in(State(store): State<Arc<LazyStore>>, mut request: Request, next: Next) -> Response {
+    match sign_in(&store, request.headers()).await {
         Ok(tools) => {
             request.extensions_mut().insert(Arc::new(tools));
             next.run(request).await
@@ -110,8 +112,8 @@ async fn call(Path(tool): Path<String>, Extension(tools): Extension<Arc<Tools>>,
     answer(&result)
 }
 
-async fn health(State(door): State<Arc<Door>>) -> Response {
-    let alive = async { door.store().await?.ping().await };
+async fn health(State(store): State<Arc<LazyStore>>) -> Response {
+    let alive = async { store.get().await?.ping().await };
     answer(&alive.await.map(|()| json!({ "database": "reachable" })))
 }
 

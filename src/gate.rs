@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use chrono::Datelike;
 use regex::Regex;
 
 use crate::memory::{Draft, Scope};
@@ -35,6 +36,12 @@ pub(crate) fn check_limits(draft: &Draft) -> Result<()> {
     }
     if draft.content.len() > CONTENT_MAX_BYTES {
         return Err(Error::invalid("content", format!("longer than {CONTENT_MAX_BYTES} bytes")));
+    }
+    for (field, date) in [("review_at", draft.review_at), ("expires_at", draft.expires_at)] {
+        // The database cannot hold every date that can be written down.
+        if date.is_some_and(|date| !(1..=9999).contains(&date.year())) {
+            return Err(Error::invalid(field, "the year is 1 to 9999"));
+        }
     }
     for (field, text) in texts(draft) {
         present(field, text)?;

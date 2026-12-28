@@ -69,14 +69,16 @@ lams --as claude mcp                           # the command for the settings of
 
 | Tool | Does |
 |---|---|
-| `mem_context` | what to know at the start: pinned memories, conflicts, constraints, preferences, conventions, the last three summaries, decisions and what is due for a check, within `max_bytes` |
+| `mem_context` | what to know at the start: pinned memories, conflicts, constraints, preferences, conventions, the last three summaries, decisions and what is due for a check, within `max_bytes` of memories |
 | `mem_search`, `mem_get` | find snippets, read a memory whole or with its history |
 | `mem_save`, `mem_revise` | write a new fact, change one on the revision that was read |
 | `mem_summary` | hand the session over to the next one; calling it again replaces the summary |
 | `mem_forget` | erase for good |
 
 Everything else stays with you and the command line. An agent starts without the database too: its calls answer
-`database_unavailable` until the database is back.
+`database_unavailable` until the database is back. After `lams model install` restart what is running.
+
+The session is one run of `lams mcp`; `LAMS_SESSION` gives it a name of your own, so that a restart continues it.
 
 ### HTTP
 
@@ -93,7 +95,7 @@ tokens are sent in the clear.
 - Every request needs `Authorization: Bearer <token>`. Nobody is the owner here.
 - `directory` is required where a tool takes it, as an absolute path on this host.
 - The header `Lams-Session` names the session. Without it there are no summaries and no memories of a session.
-- The body is the same JSON envelope as on the command line, and the status follows its error: 400 for what to correct,
+- Under `/v1` and `/health` the tools answer with the same JSON envelope as the command line. The status follows its error: 400 for what to correct,
   401, 403, 404, 409 for conflicts and unclear projects, 410 for a forgotten memory, 503 without the database.
 
 ### Settings

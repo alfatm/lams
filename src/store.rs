@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, SubsecRound, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::types::Json;
@@ -68,7 +69,7 @@ impl Store {
             Schema::Behind => return Err(Error::SchemaOutdated),
         }
         connection.close().await?;
-        let pool = PgPoolOptions::new().max_connections(8).connect_lazy_with(options);
+        let pool = PgPoolOptions::new().max_connections(8).acquire_timeout(CONNECT_TIMEOUT).connect_lazy_with(options);
         let caller = Caller::Owner { name: "owner".into() };
         Ok(Self { pool, model: Err("no model was loaded".into()), caller })
     }
@@ -374,7 +375,9 @@ impl Store {
         let saved = Saved { id, revision: Uuid::now_v7() };
         let mut tx = self.pool.begin().await?;
         let home = self.lock_current(&mut tx, id, expected).await?;
-        if draft.topic_key != base.topic_key {
+        // Another memory may have taken the topic while this one had expired.
+        let had_expired = base.expires_at.is_some_and(|expires_at| expires_at <= Utc::now());
+        if draft.topic_key != base.topic_key || had_expired {
             require_free_topic(&mut tx, &home, draft.topic_key.as_deref()).await?;
         }
         let new = New { id: saved.revision, parents: expected, created_at: Utc::now(), meaning };
@@ -517,10 +520,13 @@ async fn insert_memory(tx: &mut PgTransaction<'_>, home: &Home, created_at: Date
     Ok(())
 }
 
-/// One topic, one memory: an agent that has forgotten its note would write it again. Two saves at the same moment, or
-/// two hosts, can still give a topic two memories.
+/// One topic, one memory: an agent that has forgotten its note would write it again. The lock is for two saves at the
+/// same moment; two hosts can still give a topic two memories.
 async fn require_free_topic(tx: &mut PgTransaction<'_>, home: &Home, topic: Option<&str>) -> Result<()> {
     let Some(topic) = topic else { return Ok(()) };
+    let key = format!("{:?}", (home.project, &home.scope, &home.scope_key, topic));
+    let key = Sha256::digest(key).first_chunk().copied().map(i64::from_be_bytes);
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(key).execute(&mut **tx).await?;
     let holders = sqlx::query_as::<_, (Uuid, Uuid)>(
         "SELECT m.id, r.id FROM memory m JOIN memory_head h ON h.memory_id = m.id JOIN revision r ON r.id = h.revision_id \
          WHERE m.project_id IS NOT DISTINCT FROM $1 AND m.scope = $2 AND m.scope_key IS NOT DISTINCT FROM $3 \

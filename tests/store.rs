@@ -792,3 +792,27 @@ async fn the_command_line_answers_in_one_envelope() {
     assert_eq!(refused["error"]["code"], "database_unavailable");
     assert!(!refused.to_string().contains("hunter2"));
 }
+
+#[tokio::test]
+async fn a_topic_keeps_one_memory() {
+    let (_, store) = database().await;
+    let on_topic = |title: &str| Draft { topic_key: Some("auth/token".into()), ..draft(title) };
+    let past = Draft { expires_at: "2020-01-01T00:00:00Z".parse().ok(), ..on_topic("Past") };
+    let past = store.save(&nowhere(), &Scope::Global, &past).await.unwrap();
+    // Of saves at the same moment one gets it. In the first rounds the connections are still being made.
+    let here = nowhere();
+    for topic in ["a", "b", "c", "d", "auth/token"] {
+        let on_topic = |n| Draft { topic_key: Some(topic.into()), ..draft(&format!("Writer {n}")) };
+        let drafts: Vec<Draft> = (0..8).map(on_topic).collect();
+        let saves = drafts.iter().map(|draft| store.save(&here, &Scope::Global, draft));
+        let saved = futures_util::future::join_all(saves).await;
+        let codes: BTreeSet<_> = saved.iter().filter_map(|saved| saved.as_ref().err().map(Error::code)).collect();
+        assert_eq!((saved.iter().flatten().count(), codes), (1, BTreeSet::from(["topic_taken"])));
+    }
+    // The expired one cannot come back to it.
+    let revive = Changes { clear: vec![Clearable::ExpiresAt], ..Changes::default() };
+    let revived = store.revise(past.id, &[past.revision], revive, Source::default(), "bob".into()).await;
+    assert_eq!(revived.unwrap_err().code(), "topic_taken");
+    // Elsewhere the same question may have another answer.
+    store.save(&remote("host/acme/api"), &Scope::Project, &on_topic("Here")).await.unwrap();
+}

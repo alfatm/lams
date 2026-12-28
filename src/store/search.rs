@@ -47,7 +47,7 @@ pub struct Found {
 /// The types a session starts with, the most binding first. The others are found when they are asked for.
 const OPENING: [Kind; 5] = [Kind::Constraint, Kind::Preference, Kind::Convention, Kind::Summary, Kind::Decision];
 /// Older ones tell of work that is long done.
-const SUMMARIES_MAX: usize = 3;
+const SUMMARIES_MAX: i64 = 3;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Context {
@@ -201,6 +201,18 @@ impl Store {
             sqlx::query_scalar::<_, Uuid>("SELECT memory_id FROM memory_head GROUP BY memory_id HAVING count(*) > 1")
                 .fetch_all(&mut *tx)
                 .await?;
+        // Every session leaves one, so that they would crowd out all the rest.
+        let summaries = bind_viewer!(
+            sqlx::query_scalar::<_, Uuid>(visible!(
+                "m.id",
+                "",
+                "AND r.type = 'summary' AND NOT r.pinned ORDER BY r.created_at DESC LIMIT $6"
+            )),
+            viewer
+        )
+        .bind(SUMMARIES_MAX)
+        .fetch_all(&mut *tx)
+        .await?;
         let rows = bind_viewer!(
             sqlx::query_as::<_, HitRow>(visible!(
                 "m.id, r.id AS revision, r.type AS kind, r.title, left(r.content, 1000) AS content, m.scope, \
@@ -208,6 +220,7 @@ impl Store {
                  coalesce(r.review_at <= now(), false) AS review_due, m.id = ANY($6) AS conflict",
                 "",
                 "AND (r.pinned OR m.id = ANY($6) OR r.type = ANY($7) OR r.review_at <= now()) \
+                 AND (r.type <> 'summary' OR r.pinned OR m.id = ANY($6) OR m.id = ANY($9)) \
                  ORDER BY (r.pinned OR m.id = ANY($6)) DESC, array_position($7, r.type), r.created_at DESC LIMIT $8"
             )),
             viewer
@@ -215,17 +228,15 @@ impl Store {
         .bind(&conflicts)
         .bind(OPENING.map(|kind| kind.as_str()))
         .bind(LANE_MAX)
+        .bind(&summaries)
         .fetch_all(&mut *tx)
         .await?;
         let mut context = Context { degraded: unread, ..Context::default() };
         let mut left = max_bytes;
-        let mut summaries = 0;
         for row in rows {
-            let is_summary = row.kind == Kind::Summary.as_str();
-            summaries += usize::from(is_summary);
             let hit = row.into_hit(&[]);
             let size = serde_json::to_string(&hit).map_or(usize::MAX, |json| json.len() + 1);
-            if size > left || (is_summary && summaries > SUMMARIES_MAX && !hit.pinned) {
+            if size > left {
                 context.omitted += 1;
                 continue;
             }

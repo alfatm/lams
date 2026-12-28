@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use lams::access::{Area, Level};
 use lams::archive::Archive;
-use lams::config::{self, Access, Config};
+use lams::config::{self, Access, Config, LazyStore};
 use lams::error::without_secrets;
 use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
 use lams::model;
@@ -425,7 +425,7 @@ async fn run(cli: Cli) -> Result<Value> {
         }
         Command::Mcp => {
             let session = std::env::var("LAMS_SESSION").unwrap_or_else(|_| Uuid::now_v7().to_string());
-            let tools = Tools::new(access(&settings)?, Some(directory.to_owned()), Some(session));
+            let tools = Tools::new(LazyStore::new(access(&settings)?), Some(directory.to_owned()), Some(session));
             mcp::Server::new(Some(Arc::new(tools))).serve_stdio().await?;
             Ok(json!({ "served": true }))
         }

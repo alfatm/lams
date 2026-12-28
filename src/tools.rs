@@ -9,12 +9,11 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use crate::config::Access;
+use crate::config::LazyStore;
 use crate::error::without_secrets;
-use crate::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
+use crate::memory::{Changes, Clearable, Draft, Kind, Saved, Scope, Source};
 use crate::project::Place;
 use crate::store::Store;
 use crate::store::search::{LIMIT_MAX, Query};
@@ -40,6 +39,9 @@ where it is kept.";
 
 const ENGLISH: &str = "English only: search matches words, so a record in another language is not found and gets \
                        duplicated. Quote original strings verbatim.";
+
+/// It becomes a part of the summary's topic.
+const SESSION_MAX_BYTES: usize = 256;
 
 const CONTEXT_BYTES: usize = 4000;
 const CONTEXT_BYTES_MAX: usize = 32_000;
@@ -143,7 +145,7 @@ struct ForgetArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ContextArgs {
-    /// The size of the answer, 500 to 32000; 4000 by default
+    /// How many bytes of memories, 500 to 32000; 4000 by default
     max_bytes: Option<usize>,
     /// Any directory of the repository; by default the one you work in
     directory: Option<PathBuf>,
@@ -223,30 +225,27 @@ pub fn list() -> Vec<Tool> {
     ]
 }
 
-/// The tools of one client. The store is opened with the first call that needs it, and again until it succeeds: an agent
-/// must start without its memory too.
+/// The tools of one client.
 #[derive(Debug)]
 pub struct Tools {
-    access: Access,
-    store: OnceCell<Store>,
+    store: LazyStore,
     /// Where the client works, if that is known.
     directory: Option<PathBuf>,
     session: Option<String>,
 }
 
 impl Tools {
-    pub fn new(access: Access, directory: Option<PathBuf>, session: Option<String>) -> Self {
-        Self { access, store: OnceCell::new(), directory, session }
-    }
-
-    /// With a store that a client has signed in to already.
-    pub fn signed_in(access: Access, store: Store, session: Option<String>) -> Self {
-        Self { access, store: OnceCell::new_with(Some(store)), directory: None, session }
+    pub fn new(store: LazyStore, directory: Option<PathBuf>, session: Option<String>) -> Self {
+        Self { store, directory, session: session.filter(|session| !session.is_empty()) }
     }
 
     fn session(&self) -> Result<&str> {
         let missing = "this client does not say which session it is; over HTTP it is the header Lams-Session";
-        self.session.as_deref().ok_or_else(|| Error::invalid("session", missing))
+        let session = self.session.as_deref().ok_or_else(|| Error::invalid("session", missing))?;
+        if session.len() > SESSION_MAX_BYTES {
+            return Err(Error::invalid("session", format!("its name is longer than {SESSION_MAX_BYTES} bytes")));
+        }
+        Ok(session)
     }
 
     pub async fn call(&self, name: &str, arguments: Value) -> Result<Value> {
@@ -263,7 +262,7 @@ impl Tools {
     }
 
     async fn store(&self) -> Result<&Store> {
-        self.store.get_or_try_init(|| self.access.open_with_model()).await
+        self.store.get().await
     }
 
     async fn place(&self, directory: Option<PathBuf>) -> Result<Place> {
@@ -327,7 +326,7 @@ impl Tools {
             review_at: args.review_at,
             expires_at: args.expires_at,
             source: self.source(&place, args.file, args.symbol),
-            author: self.access.author.clone(),
+            author: self.store.access().author.clone(),
         };
         Ok(json!(self.store().await?.save(&place, &scope, &draft).await?))
     }
@@ -345,7 +344,7 @@ impl Tools {
             clear: args.clear,
         };
         let source = self.source(&place, args.file, args.symbol);
-        let author = self.access.author.clone();
+        let author = self.store.access().author.clone();
         Ok(json!(self.store().await?.revise(args.id, &args.expected_revisions, changes, source, author).await?))
     }
 
@@ -360,13 +359,18 @@ impl Tools {
             review_at: None,
             expires_at: None,
             source: self.source(&place, None, None),
-            author: self.access.author.clone(),
+            author: self.store.access().author.clone(),
         };
         let store = self.store().await?;
         let saved = store.save(&place, &Scope::Project, &draft).await;
         let Err(Error::TopicTaken { id, current, .. }) = saved else { return Ok(json!(saved?)) };
         let changes = Changes { title: Some(draft.title), content: Some(draft.content), ..Changes::default() };
-        Ok(json!(store.revise(id, &current, changes, draft.source, draft.author).await?))
+        let revised = store.revise(id, &current, changes, draft.source, draft.author).await;
+        // The same text once more, as after an answer that got lost.
+        if let (Err(Error::Invalid { field: "changes", .. }), [revision]) = (&revised, current.as_slice()) {
+            return Ok(json!(Saved { id, revision: *revision }));
+        }
+        Ok(json!(revised?))
     }
 
     async fn forget(&self, args: ForgetArgs) -> Result<Value> {
