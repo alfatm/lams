@@ -64,7 +64,8 @@ lams project bind --remote      # back to the project of its own remote
 ```
 
 When the `origin` of a directory changes and its project has memories, LAMS answers `project_ambiguous` until you bind it
-again: the repository may have been renamed, or another one may have taken its place. Memories stay in the project they were saved in, also when a repository is bound
+again: the repository may have been renamed, or another one may have taken its place. An `origin` you have already
+answered for is not asked about again. Memories stay in the project they were saved in, also when a repository is bound
 elsewhere later.
 
 ## Development

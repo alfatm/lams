@@ -7,8 +7,8 @@ use serde::Serialize;
 use tokio::process::Command;
 use uuid::Uuid;
 
-use crate::error::without_urls;
-use crate::{Error, Result};
+use crate::error::without_secrets;
+use crate::{Error, Result, secret};
 
 /// The namespace of project ids made from a remote. Changing it would split every project in two.
 const REMOTE_NAMESPACE: Uuid = Uuid::from_u128(0x1f0e_9c52_6a7b_5d43_9e1c_7b2f_4a86_d035);
@@ -44,8 +44,12 @@ impl Place {
             None => git_dir,
         };
         let url = git(&dir, &["remote", "get-url", "origin"]).await?;
+        let remote = url.as_deref().and_then(remote_key);
+        if let Some(kind) = remote.as_deref().and_then(secret::find) {
+            return Err(Error::SecretFound { field: "origin", kind });
+        }
         Ok(Self {
-            remote: url.as_deref().and_then(remote_key),
+            remote,
             path,
             branch: git(&dir, &["symbolic-ref", "--short", "-q", "HEAD"]).await?,
             commit: git(&dir, &["rev-parse", "-q", "--verify", "HEAD"]).await?,
@@ -74,7 +78,7 @@ async fn git(dir: &Path, args: &[&str]) -> Result<Option<String>> {
     if reason.is_empty() || reason.contains("not a git repository (or any") || reason.contains("No such remote") {
         return Ok(None);
     }
-    Err(failed(without_urls(reason)))
+    Err(failed(without_secrets(reason)))
 }
 
 /// Forges where `Acme/API` and `acme/api` are one repository. Elsewhere they may be two.
@@ -109,6 +113,9 @@ pub fn remote_key(url: &str) -> Option<String> {
     };
     let host = host.trim_end_matches('.').to_lowercase();
     let port = port.trim_start_matches(':');
+    // A query is no part of a repository's name, and it may hold a token.
+    let path = if web_port.is_some() { path.split(['?', '#']).next().unwrap_or(path) } else { path };
+    let is_forge = CASELESS_FORGES.contains(&host.as_str());
     let port = match web_port {
         Some(usual) if !port.is_empty() && port != usual => format!(":{port}"),
         _ => String::new(),
@@ -119,14 +126,14 @@ pub fn remote_key(url: &str) -> Option<String> {
     if path.is_empty() || !is_the_same_everywhere(&host) {
         return None;
     }
-    // `alice@host:api` is in Alice's home, so it is not `bob@host:api`. On a forge everybody is `git`.
-    let owner = match (home, user) {
+    // `alice@host:api` is in Alice's home, so it is not `bob@host:api`. A forge has no homes.
+    let owner = match (home && !is_forge, user) {
         (false, _) | (true, "git") => String::new(),
         // Whoever is logged in here, and that differs between hosts.
         (true, "") => return None,
         (true, user) => format!("{user}@"),
     };
-    let path = if CASELESS_FORGES.contains(&host.as_str()) { path.to_lowercase() } else { path.to_owned() };
+    let path = if is_forge { path.to_lowercase() } else { path.to_owned() };
     Some(format!("{owner}{host}{port}/{path}"))
 }
 
@@ -174,6 +181,8 @@ mod tests {
             "https://github.com/acme/api/",
             "https://github.com:443/acme/api",
             "https://GitHub.com./acme/api",
+            "token@github.com:acme/api",
+            "https://github.com/acme/api.git?private_token=x",
         ] {
             assert_eq!(remote_key(url).as_deref(), Some("github.com/acme/api"), "{url}");
         }

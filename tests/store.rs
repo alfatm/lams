@@ -89,6 +89,9 @@ async fn whole_life(store: &Store) {
     let project = store.bind(&cloned, Binding::Remote).await.unwrap();
     assert_eq!(store.resolve(&cloned).await.unwrap(), project);
 
+    let respelled = Place { remote: Some(format!("host/acme/{run}-2")), ..cloned.clone() };
+    assert_eq!(store.resolve(&cloned).await.unwrap(), project);
+
     let first = store.save(&cloned, &Scope::Branch("main".into()), &draft("One")).await.unwrap();
     let read = store.get(first.id).await.unwrap();
     assert_eq!(
@@ -101,6 +104,7 @@ async fn whole_life(store: &Store) {
     assert_eq!(saved.source.file.as_deref(), Some("src/auth.rs"));
     assert!(saved.parents.is_empty());
 
+    assert_eq!(store.resolve(&respelled).await.unwrap_err().code(), "project_ambiguous");
     let changes = Changes { title: Some("Two".into()), clear: vec![Clearable::ExpiresAt], ..Changes::default() };
     let second = store.revise(first.id, first.revision, changes, Source::default(), "bob".into()).await.unwrap();
     let read = store.get(first.id).await.unwrap();
@@ -359,7 +363,39 @@ async fn a_changed_origin_is_noticed_and_asked_about() {
     assert_eq!(store.resolve(&place).await.unwrap_err().code(), "project_ambiguous");
     let other = store.bind(&place, Binding::Remote).await.unwrap();
     assert_ne!(other, second);
+    store.save(&place, &Scope::Project, &draft("Theirs")).await.unwrap();
+
+    // Both have been here, as two containers do that mount at one path: neither is asked about again.
+    git(&dir, &["remote", "set-url", "origin", "git@github.com:acme/api.git"]);
+    assert_eq!(store.resolve(&Place::of(&dir).await.unwrap()).await.unwrap(), second);
     assert_eq!(store.resolve(&place).await.unwrap(), other);
+
+    git(&dir, &["remote", "remove", "origin"]);
+    let gone = store.resolve(&Place::of(&dir).await.unwrap()).await.unwrap_err();
+    assert_eq!(gone.code(), "project_unresolved");
+    assert!(gone.to_string().contains(&other.id.to_string()), "{gone}");
+}
+
+/// Both write the same rows for a repository that is new to LAMS.
+#[tokio::test]
+async fn a_save_and_a_bind_on_first_sight_do_not_deadlock() {
+    let (_, store) = database().await;
+    let target = store.resolve(&remote("host/acme/target")).await.unwrap();
+    for n in 0..60 {
+        let place = remote(&format!("host/new/{n}"));
+        let binding = match n % 3 {
+            0 => Binding::Existing(target.id),
+            1 => Binding::New("New".into()),
+            _ => Binding::Remote,
+        };
+        let here = draft("Here");
+        let (saved, bound) = tokio::join!(store.save(&place, &Scope::Project, &here), store.bind(&place, binding));
+        if let Err(error) = bound {
+            assert_eq!(error.code(), "project_bound");
+        }
+        let memory = store.get(saved.unwrap().id).await.unwrap();
+        assert_eq!(memory.project_id, Some(store.resolve(&place).await.unwrap().id));
+    }
 }
 
 /// A save that found its project just before the binding moved would leave its memory out of sight.
@@ -397,6 +433,13 @@ async fn a_repository_that_git_refuses_to_read_is_an_error() {
     repository(&broken, Some("git@github.com:acme/api.git"));
     std::fs::write(broken.join(".git/config"), "[core\n").unwrap();
     assert_eq!(Place::of(&broken).await.unwrap_err().code(), "repository_unreadable");
+
+    let leaking = root.path().join("leaking");
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    repository(&leaking, Some(&format!("{token}@git.example:acme/api")));
+    let refused = Place::of(&leaking).await.unwrap_err();
+    assert_eq!(refused.code(), "secret_found");
+    assert!(!refused.to_string().contains(&token));
 
     let orphan = root.path().join("orphan");
     std::fs::create_dir(&orphan).unwrap();
@@ -547,6 +590,8 @@ async fn the_command_line_answers_in_one_envelope() {
     let mistyped = run(&url, &["postgres://nobody:hunter2@host/none"]);
     assert_eq!(mistyped["error"]["code"], "invalid");
     assert!(!mistyped.to_string().contains("hunter2"));
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    assert!(!run(&url, &["save", &token]).to_string().contains(&token));
     run(&url, &["init"]);
     let saved = run(&url, &["save", "--scope", "global", "--type", "lesson", "--title", "T", "--content", "C"]);
     let id = saved["data"]["id"].as_str().unwrap();

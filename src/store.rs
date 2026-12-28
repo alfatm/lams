@@ -299,9 +299,13 @@ async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
         Some(remote) => by_alias(tx, "remote", remote).await?,
         None => None,
     };
+    let known = match &place.remote {
+        Some(remote) => is_known_checkout(tx, &place.path, remote).await?,
+        None => false,
+    };
     let by_path = match by_alias(tx, "path", &place.path).await? {
-        Some(project) => Some(project),
-        None => by_former_remote(tx, place).await?,
+        None if place.remote.is_some() && !known => by_former_remote(tx, place).await?,
+        bound => bound,
     };
     match (&place.remote, by_remote, by_path) {
         // The same repository under a new address, or another one in its place: only the user knows.
@@ -315,48 +319,64 @@ async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
             Err(Error::ProjectAmbiguous { path, bound: bound.id, remote, other, other_holds })
         }
         (Some(remote), Some(project), _) => {
-            remember_checkout(tx, &place.path, remote).await?;
+            if !known {
+                remember_checkout(tx, &place.path, remote).await?;
+            }
             Ok(project)
         }
         (_, _, Some(project)) | (None, Some(project), _) => Ok(project),
         (Some(remote), None, None) => {
-            remember_checkout(tx, &place.path, remote).await?;
             let project = project::of_remote(remote);
             insert_project(tx, &project).await?;
             insert_alias(tx, "remote", remote, project.id).await?;
             // Another process may have bound the remote first: its answer stands.
-            Ok(by_alias(tx, "remote", remote).await?.unwrap_or(project))
+            let project = by_alias(tx, "remote", remote).await?.unwrap_or(project);
+            remember_checkout(tx, &place.path, remote).await?;
+            Ok(project)
         }
-        (None, None, None) => Err(Error::ProjectUnresolved {
-            path: place.path.clone(),
-            reason: "it has no `origin` remote that means the same repository on every host".into(),
-        }),
+        (None, None, None) => {
+            let mut reason = "it has no `origin` remote that means the same repository on every host".to_owned();
+            let former = by_former_remote(tx, place).await?;
+            if let Some(former) = former {
+                reason.push_str(&format!("; with its former remote it led to the project {}", former.id));
+            }
+            Err(Error::ProjectUnresolved { path: place.path.clone(), reason })
+        }
     }
 }
 
-/// The project of the remote this path had before, if `origin` has changed and there are memories to miss.
+/// The project this path led to under its former remote, if that one holds memories to miss.
 async fn by_former_remote(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Option<Project>> {
-    let Some(remote) = &place.remote else { return Ok(None) };
-    let former = sqlx::query_scalar::<_, String>("SELECT remote FROM checkout WHERE path = $1 AND remote <> $2")
-        .bind(&place.path)
-        .bind(remote)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let former = sqlx::query_scalar::<_, Uuid>(
+        "SELECT a.project_id FROM checkout c JOIN project_alias a ON a.kind = 'remote' AND a.key = c.remote \
+         WHERE c.path = $1 AND c.remote IS DISTINCT FROM $2 ORDER BY c.first_seen DESC, c.remote LIMIT 1",
+    )
+    .bind(&place.path)
+    // A concurrent `bind` may have just recorded the present one.
+    .bind(&place.remote)
+    .fetch_optional(&mut **tx)
+    .await?;
     let Some(former) = former else { return Ok(None) };
-    let Some(project) = by_alias(tx, "remote", &former).await? else { return Ok(None) };
-    let holds = holds_memories(tx, project.id).await?;
-    Ok(holds.then_some(project))
+    let holds = holds_memories(tx, former).await?;
+    if holds { project_by_id(tx, former).await } else { Ok(None) }
 }
 
+async fn is_known_checkout(tx: &mut PgTransaction<'_>, path: &str, remote: &str) -> Result<bool> {
+    let known = sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM checkout WHERE path = $1 AND remote = $2)")
+        .bind(path)
+        .bind(remote)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(known)
+}
+
+/// Call it after the aliases are locked: another order deadlocks with a concurrent `bind`.
 async fn remember_checkout(tx: &mut PgTransaction<'_>, path: &str, remote: &str) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO checkout (path, remote) VALUES ($1, $2) \
-         ON CONFLICT (path) DO UPDATE SET remote = excluded.remote WHERE checkout.remote <> excluded.remote",
-    )
-    .bind(path)
-    .bind(remote)
-    .execute(&mut **tx)
-    .await?;
+    sqlx::query("INSERT INTO checkout (path, remote) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(path)
+        .bind(remote)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 

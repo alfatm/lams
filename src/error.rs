@@ -6,6 +6,8 @@ use regex::Regex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::secret;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
@@ -97,10 +99,14 @@ fn ambiguous(path: &str, bound: Uuid, remote: &str, other: Option<Uuid>, other_h
     )
 }
 
-/// A URL may hold a password or a token.
-pub fn without_urls(text: &str) -> String {
+/// Somebody else's message, without what must not be repeated.
+pub fn without_secrets(text: &str) -> String {
     static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S+://\S+").expect("a valid pattern"));
-    URL.replace_all(text, "<url>").into_owned()
+    let text = URL.replace_all(text, "<url>").into_owned();
+    match secret::find(&text) {
+        Some(kind) => format!("the message is left out, because it holds a secret ({kind})"),
+        None => text,
+    }
 }
 
 impl Error {
@@ -135,7 +141,9 @@ impl Error {
                 error["expected_revision"] = json!(expected);
                 error["current_revisions"] = json!(current);
             }
-            Self::NotEnglish { field } | Self::Invalid { field, .. } => error["field"] = json!(field),
+            Self::NotEnglish { field } | Self::SecretFound { field, .. } | Self::Invalid { field, .. } => {
+                error["field"] = json!(field);
+            }
             _ => {}
         }
         json!({ "ok": false, "error": error })

@@ -12,10 +12,12 @@ CREATE TABLE project_alias (
     PRIMARY KEY (kind, key)
 );
 
--- The remote each repository of this host had when it was last seen, to notice that `origin` has changed.
+-- The remotes each directory of this host has had, to notice a new `origin`.
 CREATE TABLE checkout (
-    path   text PRIMARY KEY,
-    remote text NOT NULL
+    path       text NOT NULL,
+    remote     text NOT NULL,
+    first_seen timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (path, remote)
 );
 
 -- The identity of a memory. Everything that can be edited is in its revisions.
