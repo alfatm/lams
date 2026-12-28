@@ -1,0 +1,18 @@
+PREPARE lex(uuid[],tsquery) AS SELECT d.memory_id, round(ts_rank_cd(d.tsv,$2)::numeric,4) r FROM search_doc d JOIN memory m ON m.id=d.memory_id WHERE m.project_id=ANY($1) AND m.status='active' AND (m.expires_at IS NULL OR m.expires_at>now()) AND d.tsv @@ $2 ORDER BY r DESC, d.memory_id LIMIT 50;
+PREPARE trg(uuid[],text) AS SELECT d.memory_id, round(word_similarity($2,d.title)::numeric,4) r FROM search_doc d JOIN memory m ON m.id=d.memory_id WHERE m.project_id=ANY($1) AND m.status='active' AND (m.expires_at IS NULL OR m.expires_at>now()) AND $2 <% d.title ORDER BY r DESC, d.memory_id LIMIT 50;
+PREPARE vec(uuid[],vector) AS SELECT e.memory_id FROM embedding e JOIN memory m ON m.id=e.memory_id WHERE m.project_id=ANY($1) AND m.status='active' AND (m.expires_at IS NULL OR m.expires_at>now()) AND e.model='m1' ORDER BY e.vec <=> $2, e.memory_id LIMIT 50;
+PREPARE fet(uuid[]) AS SELECT m.id,m.type,r.title,left(r.content,80),m.meta FROM memory m JOIN revision r ON r.id=m.head_revision WHERE m.id=ANY($1) ORDER BY m.id;
+PREPARE ctx(uuid,int) AS SELECT m.id,m.type,r.title FROM memory m JOIN revision r ON r.id=m.head_revision WHERE m.project_id=$1 AND m.status='active' AND (m.expires_at IS NULL OR m.expires_at>now()) AND (m.pinned OR m.type=ANY('{decision,convention}')) ORDER BY m.pinned DESC, m.updated_at DESC, m.id LIMIT $2;
+PREPARE flt(uuid,text,text) AS SELECT m.id FROM memory m WHERE ($1 IS NULL OR m.project_id=$1) AND ($2 IS NULL OR m.type=$2) AND ($3 IS NULL OR m.meta @> jsonb_build_object('branch',$3)) ORDER BY m.updated_at DESC, m.id LIMIT 20;
+PREPARE pull(uuid[],uuid,bigint,int) AS SELECT event_id,origin_seq FROM sync_op WHERE project_id=ANY($1) AND origin_node=$2 AND origin_seq>$3 ORDER BY origin_seq LIMIT $4;
+PREPARE vecm AS SELECT origin_node,max(origin_seq),count(*) FROM sync_op GROUP BY origin_node ORDER BY 1;
+PREPARE hds(uuid) AS SELECT r.id FROM revision r WHERE r.memory_id=$1 AND NOT EXISTS (SELECT 1 FROM revision_parent p WHERE p.parent_id=r.id) ORDER BY r.id;
+PREPARE cfl(uuid) AS SELECT r.memory_id,count(*) FROM revision r JOIN memory m ON m.id=r.memory_id WHERE m.project_id=$1 AND NOT EXISTS (SELECT 1 FROM revision_parent p WHERE p.parent_id=r.id) GROUP BY r.memory_id HAVING count(*)>1 ORDER BY 1;
+PREPARE anc(uuid) AS WITH RECURSIVE a(id) AS (SELECT $1 UNION SELECT p.parent_id FROM a JOIN revision_parent p ON p.revision_id=a.id) SELECT id FROM a ORDER BY id;
+PREPARE cas(uuid,uuid,uuid) AS UPDATE memory SET head_revision=$3, updated_at='2026-07-01' WHERE id=$1 AND head_revision=$2 RETURNING id,head_revision;
+PREPARE seq AS UPDATE node_counter SET seq=seq+1 RETURNING seq;
+PREPARE ins(uuid,uuid,bigint) AS INSERT INTO sync_op VALUES ($1,$2,$3,md5('p3')::uuid,NULL,'k','{}','2026-01-01') ON CONFLICT DO NOTHING RETURNING origin_seq;
+PREPARE clr(uuid) AS DELETE FROM revision WHERE memory_id=$1 RETURNING id;
+PREPARE ups(uuid) AS INSERT INTO search_doc(memory_id,title,content) VALUES ($1,'новый token','x') ON CONFLICT (memory_id) DO UPDATE SET title=excluded.title,content=excluded.content RETURNING title;
+PREPARE clm(int) AS SELECT id FROM job WHERE run_at<=now() AND (locked_until IS NULL OR locked_until<now()) ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED;
+PREPARE mrk(bigint[]) AS UPDATE job SET locked_until=now()+interval '1 min', attempts=attempts+1 WHERE id=ANY($1) RETURNING id;
