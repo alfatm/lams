@@ -1,5 +1,8 @@
 //! The errors a caller meets. Each has a stable code; the message says what to do next.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -23,17 +26,30 @@ pub enum Error {
     NotEnglish { field: &'static str },
     #[error("invalid {field}: {reason}")]
     Invalid { field: &'static str, reason: String },
-    #[error("cannot tell which project {path} belongs to: {reason}. Bind it with `lams project bind`")]
-    ProjectUnresolved { path: String, reason: String },
+    #[error("cannot read the repository at {path}: {reason}")]
+    RepositoryUnreadable { path: String, reason: String },
     #[error(
-        "{path} was bound by hand to the project {bound}, but its remote {remote} leads elsewhere. If it is still that \
-         project, run `lams project bind --project {bound}`; if another repository took its place, run `lams project \
-         bind {instead}`. The memories of the project left behind stay in it"
+        "cannot tell which project {path} belongs to: {reason}. For a new project run `{bind} --new <name>`, for an \
+         existing one `{bind} --project <id>`", bind = bind_command(path)
     )]
-    ProjectAmbiguous { path: String, bound: Uuid, remote: String, instead: String },
+    ProjectUnresolved { path: String, reason: String },
+    #[error("{}", ambiguous(path, *bound, remote, *other, *other_holds))]
+    ProjectAmbiguous {
+        path: String,
+        /// The project the path was bound to by hand.
+        bound: Uuid,
+        remote: String,
+        /// The project the remote already leads to.
+        other: Option<Uuid>,
+        /// The remote is the only way to the other project's memories, so it cannot be bound elsewhere.
+        other_holds: bool,
+    },
     #[error("no project has the id {0}")]
     ProjectNotFound(Uuid),
-    #[error("{key} already leads to the project {project}, which holds memories; binding it elsewhere would hide them")]
+    #[error(
+        "{key} is the only way to the memories of the project {project}; binding it elsewhere would hide them. Bind \
+         the other repository to {project} instead"
+    )]
     ProjectBound { key: String, project: Uuid },
     #[error("the database is unavailable: {0}")]
     DatabaseUnavailable(String),
@@ -54,6 +70,33 @@ pub enum Error {
     Database(sqlx::Error),
 }
 
+/// The directory is named, so that the command does not bind whatever repository it is run in.
+fn bind_command(path: &str) -> String {
+    format!("lams -C '{}' project bind", path.replace('\'', r"'\''"))
+}
+
+fn ambiguous(path: &str, bound: Uuid, remote: &str, other: Option<Uuid>, other_holds: bool) -> String {
+    let bind = bind_command(path);
+    let instead = other.map_or("--remote".to_owned(), |other| format!("--project {other}"));
+    let asked = format!("{path} was bound by hand to the project {bound}, but its remote {remote} leads elsewhere");
+    if other_holds {
+        return format!(
+            "{asked}, to a project with memories of its own. To use that one from now on, run `{bind} {instead}`; the \
+             memories saved here before stay in {bound}"
+        );
+    }
+    format!(
+        "{asked}. If it is still that project, run `{bind} --project {bound}`; if another repository took its place, run \
+         `{bind} {instead}`, and the memories saved before stay in {bound}"
+    )
+}
+
+/// A URL may hold a password or a token.
+pub fn without_urls(text: &str) -> String {
+    static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S+://\S+").expect("a valid pattern"));
+    URL.replace_all(text, "<url>").into_owned()
+}
+
 impl Error {
     pub fn code(&self) -> &'static str {
         match self {
@@ -62,6 +105,7 @@ impl Error {
             Self::RevisionConflict { .. } => "revision_conflict",
             Self::NotEnglish { .. } => "not_english",
             Self::Invalid { .. } => "invalid",
+            Self::RepositoryUnreadable { .. } => "repository_unreadable",
             Self::ProjectUnresolved { .. } => "project_unresolved",
             Self::ProjectAmbiguous { .. } => "project_ambiguous",
             Self::ProjectNotFound(_) => "project_not_found",

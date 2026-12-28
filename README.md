@@ -50,10 +50,10 @@ the space, and in the write-ahead log and in backups made earlier.
 A project is the `origin` remote of the repository, however it is spelled, so clones and worktrees share it on every
 host. Bind by hand:
 
-- a repository without a remote, or with one that other hosts read differently (a local path, `localhost`,
-  `host:path` without a user);
-- a fork that belongs to its upstream;
-- a clone whose remote goes through an alias from `~/.ssh/config`: LAMS sees the alias, not the real host.
+- a repository without a remote, or with one that other hosts may read differently: a local path, `host:path` without a
+  user, or a host without a dot (`localhost`, a machine of your network, an alias from `~/.ssh/config`);
+- a clone from a self-hosted server under another address: the web port and the letter case of the path count;
+- a fork that belongs to its upstream.
 
 ```sh
 lams project show
@@ -63,7 +63,8 @@ lams project bind --remote      # back to the project of its own remote
 ```
 
 When a repository bound by hand gets a remote, LAMS answers `project_ambiguous` until you bind it again: the same
-directory may hold another repository by now.
+directory may hold another repository by now. Memories stay in the project they were saved in, also when a repository is bound
+elsewhere later.
 
 ## Development
 

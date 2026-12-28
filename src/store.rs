@@ -111,27 +111,24 @@ impl Store {
         .bind(key)
         .fetch_one(&mut *tx)
         .await?;
+        if place.remote.is_some() {
+            // The remote decides from now on. The project the path led to keeps its memories and its id.
+            sqlx::query("DELETE FROM project_alias WHERE kind = 'path' AND key = $1")
+                .bind(&place.path)
+                .execute(&mut *tx)
+                .await?;
+        }
         if bound != target.id {
-            let used = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM memory WHERE project_id = $1 AND forgotten_at IS NULL)",
-            )
-            .bind(bound)
-            .fetch_one(&mut *tx)
-            .await?;
-            if used {
+            // One at a time: two rebindings must not each count on the other's binding.
+            sqlx::query("SELECT 1 FROM project WHERE id = $1 FOR NO KEY UPDATE").bind(bound).execute(&mut *tx).await?;
+            let only_way = is_only_way(&mut tx, kind, key, bound).await?;
+            if only_way {
                 return Err(Error::ProjectBound { key: key.clone(), project: bound });
             }
             sqlx::query("UPDATE project_alias SET project_id = $3 WHERE kind = $1 AND key = $2")
                 .bind(kind)
                 .bind(key)
                 .bind(target.id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        if place.remote.is_some() {
-            // The remote decides from now on. The project the path led to keeps its memories and its id.
-            sqlx::query("DELETE FROM project_alias WHERE kind = 'path' AND key = $1")
-                .bind(&place.path)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -305,8 +302,13 @@ async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
     match (&place.remote, by_remote, by_path) {
         // Either the repository got a remote or another one took its place: only the user knows.
         (Some(remote), by_remote, Some(bound)) if by_remote.as_ref() != Some(&bound) => {
-            let instead = by_remote.map_or("--remote".into(), |project| format!("--project {}", project.id));
-            Err(Error::ProjectAmbiguous { path: place.path.clone(), bound: bound.id, remote: remote.clone(), instead })
+            let other = by_remote.map(|project| project.id);
+            let other_holds = match other {
+                Some(other) => is_only_way(tx, "remote", remote, other).await?,
+                None => false,
+            };
+            let (path, remote) = (place.path.clone(), remote.clone());
+            Err(Error::ProjectAmbiguous { path, bound: bound.id, remote, other, other_holds })
         }
         (_, Some(project), _) | (_, None, Some(project)) => Ok(project),
         (Some(remote), None, None) => {
@@ -321,6 +323,25 @@ async fn resolve(tx: &mut PgTransaction<'_>, place: &Place) -> Result<Project> {
             reason: "it has no `origin` remote that means the same repository on every host".into(),
         }),
     }
+}
+
+/// Whether the project's memories would be out of sight without this binding.
+async fn is_only_way(tx: &mut PgTransaction<'_>, kind: &str, key: &str, project: Uuid) -> Result<bool> {
+    let used = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM memory WHERE project_id = $1 AND forgotten_at IS NULL)",
+    )
+    .bind(project)
+    .fetch_one(&mut **tx)
+    .await?;
+    let others = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM project_alias WHERE project_id = $1 AND NOT (kind = $2 AND key = $3))",
+    )
+    .bind(project)
+    .bind(kind)
+    .bind(key)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(used && !others)
 }
 
 async fn by_alias(tx: &mut PgTransaction<'_>, kind: &str, key: &str) -> Result<Option<Project>> {

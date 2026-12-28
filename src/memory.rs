@@ -100,13 +100,16 @@ pub enum Clearable {
     TopicKey,
     ReviewAt,
     ExpiresAt,
+    File,
+    Symbol,
 }
 
 impl Changes {
     /// The base with the changes on it. The author and the source are the new revision's own, except that
-    /// the file and the symbol the knowledge is about stay until another is named.
+    /// the file and the symbol the knowledge is about stay until another is named. A symbol goes with its file.
     pub(crate) fn apply(self, base: Draft, source: Source, author: String) -> Draft {
         let keep = |field| !self.clear.contains(&field);
+        let same_file = source.file.is_none() || source.file == base.source.file;
         Draft {
             topic_key: self.topic_key.or(base.topic_key.filter(|_| keep(Clearable::TopicKey))),
             review_at: self.review_at.or(base.review_at.filter(|_| keep(Clearable::ReviewAt))),
@@ -116,8 +119,8 @@ impl Changes {
             content: self.content.unwrap_or(base.content),
             pinned: self.pinned.unwrap_or(base.pinned),
             source: Source {
-                file: source.file.or(base.source.file),
-                symbol: source.symbol.or(base.source.symbol),
+                file: source.file.or(base.source.file.filter(|_| keep(Clearable::File))),
+                symbol: source.symbol.or(base.source.symbol.filter(|_| same_file && keep(Clearable::Symbol))),
                 ..source
             },
             author,

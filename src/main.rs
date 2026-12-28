@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use lams::error::without_urls;
 use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
 use lams::project::Place;
 use lams::store::{Binding, Store};
@@ -154,7 +155,7 @@ async fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         // Help and the version are texts for a person.
         Err(asked) if !asked.use_stderr() => asked.exit(),
-        parsed => parsed.map_err(|error| Error::invalid("arguments", error.to_string())),
+        parsed => parsed.map_err(|error| Error::invalid("arguments", without_urls(&error.to_string()))),
     };
     let result = match cli {
         Ok(cli) => run(cli).await,

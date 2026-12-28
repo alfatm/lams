@@ -288,8 +288,11 @@ async fn a_repository_without_a_remote_is_bound_by_hand_and_keeps_its_project() 
     git(&local, &["remote", "add", "origin", "git@github.com:acme/api.git"]);
     let place = Place::of(&local).await.unwrap();
     let refused = store.save(&place, &Scope::Project, &draft("Where")).await.unwrap_err();
-    assert!(matches!(&refused, Error::ProjectAmbiguous { bound, instead, .. }
-        if *bound == project.id && instead == "--remote"));
+    assert!(matches!(&refused, Error::ProjectAmbiguous { bound, other: None, .. } if *bound == project.id));
+    let advice = refused.to_string();
+    for option in [format!("--project {}`", project.id), "--remote`".into()] {
+        assert!(advice.contains(&format!("`lams -C '{}' project bind {option}", place.path)), "{advice}");
+    }
     assert_eq!(store.bind(&place, Binding::Existing(project.id)).await.unwrap(), project);
     assert_eq!(store.resolve(&place).await.unwrap(), project);
     // Another clone of the new remote joins it.
@@ -305,9 +308,19 @@ async fn a_path_bound_by_hand_does_not_slip_into_the_project_of_a_known_remote()
     let by_hand = Place { remote: None, ..remote("") };
     let local = store.bind(&by_hand, Binding::New("Local".into())).await.unwrap();
     store.save(&by_hand, &Scope::Project, &draft("Hidden?")).await.unwrap();
-    let refused = store.resolve(&remote("host/acme/api")).await.unwrap_err();
-    assert!(matches!(&refused, Error::ProjectAmbiguous { bound, instead, .. }
-        if *bound == local.id && *instead == format!("--project {}", known.id)));
+    let ambiguous = || async { store.resolve(&remote("host/acme/api")).await.unwrap_err() };
+    let refused = ambiguous().await;
+    assert!(matches!(&refused, Error::ProjectAmbiguous { bound, other, other_holds: false, .. }
+        if *bound == local.id && *other == Some(known.id)));
+
+    // Now a clone of the remote saves into its project, so the remote cannot be taken from it.
+    let clone = Place { path: "/clone".into(), ..remote("host/acme/api") };
+    store.save(&clone, &Scope::Project, &draft("Theirs")).await.unwrap();
+    let advice = ambiguous().await.to_string();
+    assert!(advice.contains(&format!("--project {}", known.id)), "{advice}");
+    assert!(!advice.contains(&format!("--project {}", local.id)), "{advice}");
+    let taken = store.bind(&remote("host/acme/api"), Binding::Existing(local.id)).await.unwrap_err();
+    assert_eq!(taken.code(), "project_bound");
     store.bind(&remote("host/acme/api"), Binding::Existing(known.id)).await.unwrap();
     assert_eq!(store.resolve(&remote("host/acme/api")).await.unwrap(), known);
 }
@@ -346,12 +359,12 @@ async fn a_repository_that_git_refuses_to_read_is_an_error() {
     let broken = root.path().join("broken");
     repository(&broken, Some("git@github.com:acme/api.git"));
     std::fs::write(broken.join(".git/config"), "[core\n").unwrap();
-    assert_eq!(Place::of(&broken).await.unwrap_err().code(), "project_unresolved");
+    assert_eq!(Place::of(&broken).await.unwrap_err().code(), "repository_unreadable");
 
     let orphan = root.path().join("orphan");
     std::fs::create_dir(&orphan).unwrap();
     std::fs::write(orphan.join(".git"), "gitdir: /missing/worktree\n").unwrap();
-    assert_eq!(Place::of(&orphan).await.unwrap_err().code(), "project_unresolved");
+    assert_eq!(Place::of(&orphan).await.unwrap_err().code(), "repository_unreadable");
 }
 
 #[tokio::test]
@@ -363,14 +376,50 @@ async fn a_binding_moves_until_memories_hang_on_it() {
     assert_eq!(store.bind(&fork, Binding::Existing(target.id)).await.unwrap(), target);
     assert_eq!(store.resolve(&fork).await.unwrap(), target);
 
+    // The fork was bound by mistake: the upstream still leads to what was saved.
     let kept = store.save(&fork, &Scope::Project, &draft("Kept")).await.unwrap();
-    assert_eq!(store.bind(&fork, Binding::New("Elsewhere".into())).await.unwrap_err().code(), "project_bound");
-    assert_eq!(store.resolve(&fork).await.unwrap(), target);
-    store.bind(&fork, Binding::Existing(target.id)).await.unwrap();
+    let own = store.bind(&fork, Binding::Remote).await.unwrap();
+    assert_eq!((store.resolve(&fork).await.unwrap(), store.resolve(&upstream).await.unwrap()), (own, target.clone()));
+
+    assert_eq!(store.bind(&upstream, Binding::New("Elsewhere".into())).await.unwrap_err().code(), "project_bound");
+    assert_eq!(store.resolve(&upstream).await.unwrap(), target);
+    store.bind(&upstream, Binding::Existing(target.id)).await.unwrap();
     assert_eq!(store.bind(&fork, Binding::Existing(Uuid::new_v4())).await.unwrap_err().code(), "project_not_found");
     // Nothing is left to hide.
     store.forget(kept.id, kept.revision).await.unwrap();
-    store.bind(&fork, Binding::New("Elsewhere".into())).await.unwrap();
+    store.bind(&upstream, Binding::New("Elsewhere".into())).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_last_two_ways_to_a_project_are_not_both_taken_away() {
+    let (_, store) = database().await;
+    for n in 0..40 {
+        let (one, two) = (remote(&format!("host/one/{n}")), remote(&format!("host/two/{n}")));
+        let project = store.resolve(&one).await.unwrap();
+        store.bind(&two, Binding::Existing(project.id)).await.unwrap();
+        store.save(&one, &Scope::Project, &draft("Kept")).await.unwrap();
+        let left = tokio::join!(
+            store.bind(&one, Binding::New("Elsewhere".into())),
+            store.bind(&two, Binding::New("Elsewhere".into())),
+        );
+        let codes = [left.0, left.1].map(|bound| bound.err().map(|error| error.code()));
+        assert!(codes == [None, Some("project_bound")] || codes == [Some("project_bound"), None], "{codes:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_directory_bound_by_hand_is_remembered_when_it_becomes_a_repository() {
+    let (_, store) = database().await;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("it's here");
+    std::fs::create_dir(&dir).unwrap();
+    let project = store.bind(&Place::of(&dir).await.unwrap(), Binding::New("Notes".into())).await.unwrap();
+    repository(&dir, None);
+    assert_eq!(store.resolve(&Place::of(&dir).await.unwrap()).await.unwrap(), project);
+    git(&dir, &["remote", "add", "origin", "git@github.com:acme/api.git"]);
+    let refused = store.resolve(&Place::of(&dir).await.unwrap()).await.unwrap_err();
+    assert_eq!(refused.code(), "project_ambiguous");
+    assert!(refused.to_string().contains(r"it'\''s here' project bind"), "{refused}");
 }
 
 #[tokio::test]
@@ -383,6 +432,16 @@ async fn a_revision_keeps_what_the_knowledge_is_about_until_told_otherwise() {
     let moved = store.revise(saved.id, saved.revision, Changes::default(), source("src/token.rs"), "bob".into()).await;
     let moved = moved.unwrap();
     assert_eq!(store.get(saved.id).await.unwrap().current[0].source, source("src/token.rs"));
+
+    // The symbol was in the old file.
+    let named = Source { symbol: Some("refresh".into()), ..source("src/token.rs") };
+    let named = store.revise(saved.id, moved.revision, Changes::default(), named, "bob".into()).await.unwrap();
+    let moved = store.revise(saved.id, named.revision, Changes::default(), source("src/new.rs"), "bob".into()).await;
+    let moved = moved.unwrap();
+    assert_eq!(store.get(saved.id).await.unwrap().current[0].source, source("src/new.rs"));
+    let changes = Changes { clear: vec![Clearable::File], ..Changes::default() };
+    let moved = store.revise(saved.id, moved.revision, changes, Source::default(), "bob".into()).await.unwrap();
+    assert_eq!(store.get(saved.id).await.unwrap().current[0].source, Source::default());
 
     // A newer peer knows more about its sources.
     sqlx::query("UPDATE revision SET source = '{\"file\": \"a\", \"line\": 7}' WHERE id = $1")
@@ -448,6 +507,9 @@ async fn the_command_line_answers_in_one_envelope() {
     };
     assert_eq!(run(&url, &["get", &Uuid::new_v4().to_string()])["error"]["code"], "not_initialized");
     assert_eq!(run(&url, &["get", "not-an-id"])["error"]["code"], "invalid");
+    let mistyped = run(&url, &["postgres://nobody:hunter2@host/none"]);
+    assert_eq!(mistyped["error"]["code"], "invalid");
+    assert!(!mistyped.to_string().contains("hunter2"));
     run(&url, &["init"]);
     let saved = run(&url, &["save", "--scope", "global", "--type", "lesson", "--title", "T", "--content", "C"]);
     let id = saved["data"]["id"].as_str().unwrap();
