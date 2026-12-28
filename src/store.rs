@@ -23,6 +23,7 @@ pub mod audit;
 pub mod principals;
 pub mod quarantine;
 pub mod search;
+pub mod sync;
 pub mod transfer;
 
 use audit::{Event, digest, record};

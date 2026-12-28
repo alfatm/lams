@@ -14,6 +14,7 @@ use lams::memory::{Changes, Clearable, Draft, Kind, Revision, Scope, Source};
 use lams::model::{DIMENSIONS, Embed, Model};
 use lams::project::Place;
 use lams::store::search::{Found, Query, Reindexed};
+use lams::store::sync::{Counts, Cursor, Taken};
 use lams::store::{Binding, Store};
 use sqlx::Executor;
 use sqlx::postgres::PgConnectOptions;
@@ -125,6 +126,7 @@ async fn whole_life(store: &Store) {
     assert!(store.principals().await.unwrap().iter().any(|principal| principal.name == name && principal.revoked));
     assert_eq!(store.audit(1).await.unwrap()[0].action, "principal_revoke");
     store.verify(None).await.unwrap();
+    with_itself(store, &run.to_string(), Area::Project(project.id)).await;
 
     let stale = retitle(store, first.id, first.revision, "Three").await.unwrap_err();
     assert!(matches!(stale, Error::RevisionConflict { current, .. } if current == [second.revision]));
@@ -132,6 +134,36 @@ async fn whole_life(store: &Store) {
     assert_eq!(stale.code(), "revision_conflict");
     store.forget(first.id, &[second.revision]).await.unwrap();
     assert_eq!(store.get(first.id).await.unwrap_err().code(), "forgotten");
+}
+
+/// A host that is its own peer runs every statement of the exchange.
+async fn with_itself(store: &Store, run: &str, area: Area) {
+    let (name, key) = (format!("peer {run}"), format!("key {run}"));
+    let code = store.invite(&name, area, Level::Write).await.unwrap();
+    store.join(&code, &key).await.unwrap();
+    let peer = store.clone().as_peer(&key).await.unwrap();
+    assert_eq!(peer.readable().await.unwrap(), [area]);
+    assert!(peer.may_write(area).await.unwrap());
+    let end = peer.last_change(area).await.unwrap();
+    let (from, whole) = (Cursor::default(), BTreeSet::new());
+    let page = peer.page(area, &from, &whole).await.unwrap().unwrap();
+    assert_eq!((&page.until, page.left), (&end, 0));
+    let whole = page.memories.iter().map(|memory| memory.id).collect();
+    let page = peer.page(area, &from, &whole).await.unwrap().unwrap();
+    assert!(matches!(peer.take(&page).await.unwrap(), Taken::Done(counts) if counts == Counts::default()));
+    assert_eq!(peer.read_until(area).await.unwrap(), end);
+    assert_eq!(peer.all_read_until().await.unwrap(), [(area, end.clone())]);
+    let astray = Cursor { hash: "x".into(), ..end };
+    assert!(peer.page(area, &astray, &whole).await.unwrap().is_none());
+    assert!(peer.last_change(Area::Global).await.unwrap().seq >= 0);
+    store.add_peer(&name, "https://host.example", &key, area, Level::Write).await.unwrap();
+    let called = store.peers_to_call().await.unwrap().into_iter().find(|peer| peer.name == name).unwrap();
+    store.note_exchange(called.id, None).await.unwrap();
+    let status = store.sync_status().await.unwrap();
+    let status = status.peers.iter().find(|peer| peer.name == name).unwrap();
+    assert!(status.last_sync_at.is_some() && status.last_contact_at.is_some());
+    store.revoke(&name).await.unwrap();
+    assert_eq!(store.clone().as_peer(&key).await.unwrap_err().code(), "peer_unknown");
 }
 
 async fn search(store: &Store, place: &Place, text: &str) -> Found {

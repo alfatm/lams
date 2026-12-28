@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -13,7 +13,7 @@ use crate::{Error, Result, secret};
 /// The namespace of project ids made from a remote. Changing it would split every project in two.
 const REMOTE_NAMESPACE: Uuid = Uuid::from_u128(0x1f0e_9c52_6a7b_5d43_9e1c_7b2f_4a86_d035);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub id: Uuid,
     pub name: String,

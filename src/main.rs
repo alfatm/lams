@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -12,14 +13,16 @@ use lams::archive::Archive;
 use lams::config::{self, Access, Config, LazyStore};
 use lams::connect::{self, Agent, Homes};
 use lams::error::without_secrets;
+use lams::http::Syncing;
 use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
 use lams::model;
+use lams::peer::Identity;
 use lams::project::Place;
 use lams::store::quarantine::Rewording;
 use lams::store::search::{LIMIT_MAX, Query};
 use lams::store::{Binding, Store};
 use lams::tools::{Tools, envelope};
-use lams::{Error, Result, engram, hook, http, mcp};
+use lams::{Error, Result, engram, hook, http, mcp, sync};
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use uuid::Uuid;
@@ -100,7 +103,19 @@ enum Command {
         /// A loopback address: the tokens are sent in the clear
         #[arg(long, default_value = "127.0.0.1:5443")]
         listen: SocketAddr,
+        /// Where other hosts can call, over TLS: the address of this host in your private network, port 5444
+        #[arg(long)]
+        peers: Option<SocketAddr>,
+        /// Seconds between two exchanges with a host that this one calls
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+        sync_every: u64,
     },
+    /// Other hosts with a LAMS of their own. To shut one out, use `principal revoke`
+    #[command(subcommand)]
+    Peer(PeerCommand),
+    /// The exchange with other hosts
+    #[command(subcommand)]
+    Sync(SyncCommand),
     /// Show a memory with its current revision
     Get {
         id: Uuid,
@@ -124,6 +139,53 @@ enum Command {
     /// Imported memories that wait for your decision
     #[command(subcommand)]
     Quarantine(QuarantineCommand),
+}
+
+#[derive(Subcommand)]
+enum PeerCommand {
+    /// Print a code with which one other host can join within ten minutes
+    Pair {
+        /// What to call it here
+        name: String,
+        #[command(flatten)]
+        shares: ShareArgs,
+    },
+    /// Join the host that printed the code. This host calls it from now on
+    Add {
+        /// https://<host>, or https://<host>:<port>
+        url: String,
+        /// The code; `-` reads it from the standard input
+        #[arg(long)]
+        code: String,
+        /// What to call it here
+        #[arg(long)]
+        name: String,
+        #[command(flatten)]
+        shares: ShareArgs,
+    },
+}
+
+#[derive(Args)]
+struct ShareArgs {
+    #[command(flatten)]
+    area: AreaArgs,
+    /// `write` exchanges changes both ways, `read` only gives ours away
+    #[arg(long, value_enum, default_value = "write")]
+    level: Level,
+}
+
+#[derive(Subcommand)]
+enum SyncCommand {
+    /// Exchange changes with the hosts that this one calls
+    Now {
+        /// Only this one
+        peer: Option<String>,
+        /// Compare everything again, also what was refused before
+        #[arg(long)]
+        full: bool,
+    },
+    /// Show how far each host is, and what needs you
+    Status,
 }
 
 #[derive(Args)]
@@ -470,14 +532,33 @@ async fn run(cli: Cli) -> Result<Value> {
             connect::connect(&Homes::of_user()?, &options, access(&settings)?, &url, &program).await
         }
         Command::Hook(HookCommand::SessionStart) => Ok(hook::session_start(access(&settings)).await),
-        Command::Serve { listen } => {
+        Command::Serve { listen, peers, sync_every } => {
             // A token here would seem to stand in for those of the clients.
             if settings.acting_as.is_some() || std::env::var_os("LAMS_TOKEN").is_some() {
                 return Err(Error::invalid("token", "the server needs none, its clients bring theirs"));
             }
-            http::serve(listen, access(&settings)?).await?;
+            let every = Duration::from_secs(sync_every);
+            let syncing = Syncing { listen: peers, every, directory: config::directory()? };
+            http::serve(listen, access(&settings)?, syncing).await?;
             Ok(json!({ "served": true }))
         }
+        Command::Peer(command) => {
+            let store = open().await?;
+            let identity = Identity::of(&config::directory()?)?;
+            match command {
+                PeerCommand::Pair { name, shares } => {
+                    let code = sync::pair(&store, &identity, &name, shares.area.area(), shares.level).await?;
+                    Ok(json!({ "name": name, "code": code, "valid_minutes": 10 }))
+                }
+                PeerCommand::Add { url, code, name, shares } => {
+                    let (code, area) = (text(code)?, shares.area.area());
+                    sync::add(&store, &identity, (&name, &url), &code, (area, shares.level)).await?;
+                    Ok(json!({ "name": name, "url": url, "paired": true }))
+                }
+            }
+        }
+        Command::Sync(SyncCommand::Status) => Ok(json!(open().await?.sync_status().await?)),
+        Command::Sync(SyncCommand::Now { peer, full }) => sync_now(&open_with_model().await?, peer, full).await,
         Command::Search(args) => {
             let store = open_with_model().await?;
             let query = Query { text: args.query, limit: args.limit.into(), kinds: args.kinds, session: args.session };
@@ -561,6 +642,33 @@ async fn run(cli: Cli) -> Result<Value> {
             Ok(json!({ "id": id, "forgotten": true }))
         }
     }
+}
+
+/// One host out of reach does not keep the others waiting; the command fails if any did.
+async fn sync_now(store: &Store, only: Option<String>, full: bool) -> Result<Value> {
+    let mut peers = store.peers_to_call().await?;
+    peers.retain(|peer| only.as_ref().is_none_or(|only| peer.name == *only));
+    if peers.is_empty() {
+        return Err(Error::invalid(
+            "peer",
+            "this host calls no such host; one that joined with a code calls by itself",
+        ));
+    }
+    let directory = config::directory()?;
+    let mut exchanged = serde_json::Map::new();
+    let mut failed = None;
+    for peer in peers {
+        match sync::exchange(store, &directory, &peer, full).await {
+            Ok(done) => _ = exchanged.insert(peer.name, json!(done)),
+            Err(error) => failed = failed.or(Some(error)),
+        }
+    }
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    // Without the model the search by words finds the new ones all the same.
+    let meanings = store.reindex().await.ok();
+    Ok(json!({ "exchanged": exchanged, "meanings": meanings }))
 }
 
 async fn save(store: &Store, directory: &Path, author: &str, args: SaveArgs) -> Result<Value> {

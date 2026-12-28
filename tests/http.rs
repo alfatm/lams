@@ -42,6 +42,7 @@ impl Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_lams"))
             .args(["serve", "--listen", "127.0.0.1:0", "--database-url", url])
             .env("LAMS_MODEL_DIR", "/nowhere")
+            .env("LAMS_CONFIG_DIR", "/nowhere")
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();

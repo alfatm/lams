@@ -90,7 +90,7 @@ to leave it out.
 ## An import merges histories, it does not compare times
 
 The file carries every revision with its parents, so an import adds the missing ones and sees by itself what was built on
-what. The same merge will serve the synchronization.
+what. The synchronization uses the same merge.
 
 - One id with two contents, or in two projects, is refused: one of them was changed past LAMS, and nobody knows which.
 - A field that this version does not know is an error, because ignoring it would lose it without a word.
@@ -118,7 +118,7 @@ An agent that has forgotten its note writes it again. So a second memory for the
 the answer names the first with its current revision.
 
 - **Rejected:** replacing the text silently, as Leteo does. The agent has not read what it would overwrite.
-- **Limit:** two hosts can still give a topic two memories. So does moving them in an import.
+- **Limit:** two hosts can still give a topic two memories; `lams sync status` lists them. So does moving them in an import.
 
 ## Agents get seven tools
 
@@ -159,7 +159,45 @@ that says the memory is missing, so that the agent does not take silence for an 
 - **No sessions:** every request is signed in by itself, so that a revocation counts at once. **Cost:** the client has to
   name its session.
 - **Cost:** a caller with a token learns from the answers whether a directory exists on this host.
-- **Other hosts** will come in through the synchronization over TLS, not through this port.
+- **Other hosts** come in through a port of their own, over TLS, and only to synchronize.
+
+## The audit is also the journal of the synchronization
+
+A host asks another for the changes after the last entry it has read. The audit has exactly what such a journal needs: every
+change is in it, written in the same transaction, numbered without gaps in the order of the commits.
+
+- **A place in the log is a number and the hash there.** After a restored backup the numbers come again with other changes
+  behind them; a number alone would skip those without a word. A hash that does not match starts the reading anew.
+- **One place per area** (a project, or the global memories), so that a right given later brings everything from before.
+- **The place moves in the transaction that stores the page.** So there is no separate confirmation that could get lost.
+- **A page tells what the memories look like now**, with the revisions that are new. A text that was forgotten since is
+  never sent, only its tombstone.
+- **No separate snapshot for a new host.** It reads the log from the beginning; every page is complete in itself, and the
+  order does not matter for the result. **Cost:** revisions that were replaced long ago travel too.
+- **The journal is never cut**, like the audit and the tombstones. No moment is known to be safe, and an entry is small.
+- **What comes from a peer is offered back to it once.** It costs traffic, and it is what gives a host its own changes back
+  after it was restored from a backup. A change that is known already writes no entry, so nothing circles.
+- **Rejected:** an outbox per peer. It grows for a host that never comes back, and a new host needs a second way.
+
+## Two hosts know each other by their keys
+
+- **No tokens and no certificate authority.** The pairing code carries a secret for one use and the hash of the key. From
+  then on both sides compare keys on every connection, so a database or a backup holds nothing that opens another host.
+- **The dates of the certificates are ignored**, because a wrong clock must not cut a host off.
+- **A peer is a principal**, so grants, revocation and the log work as they do for agents. Both owners have to share a
+  project, and a peer brings neither bindings nor rights.
+- **One calls, both exchange.** A laptop needs no reachable address. **Cost:** the other host cannot start an exchange.
+- **What a peer sends passes the write gate** like an import. What is refused is listed, not dropped in silence. What
+  builds on it later comes with its whole history.
+- **Not over the links of T3 Code:** they are no contract for other programs, and would need its rights.
+
+## The exchange runs beside the agents
+
+It is a job of `lams serve`, every minute, and not a part of the start or the end of a session: an agent never waits for
+another host. **Cost:** a session can start without what was written elsewhere in the last minute.
+
+- **Two hosts are what is tested.** Three in a row work by construction, since a host passes on what it has taken, but
+  nobody has checked it.
 
 ## The id of a project is computed from its remote
 
@@ -198,7 +236,7 @@ as well as a changed log.
   could be found out by trying.
 - **Limit:** the chain cannot stop somebody who rewrites all of it. A head noted down elsewhere can.
 - **Cost:** writers of one host commit one after another. Reads are not logged, because each would become a write.
-- Each host will have its own log. Hosts that work offline have no common order of events, and none is promised.
+- Each host has its own log. Hosts that work offline have no common order of events, and none is promised.
 
 ## An empty database is never filled on its own
 

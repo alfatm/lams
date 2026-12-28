@@ -1,7 +1,7 @@
 //! Who may do what. The owner has the database's address and may do everything; anybody else shows a token.
 
 use clap::ValueEnum;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -50,7 +50,8 @@ impl Level {
 }
 
 /// A part of the memory that is granted as a whole.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
 pub enum Area {
     /// The global memories and every project, also those to come.
     All,
@@ -70,6 +71,24 @@ impl Area {
             Self::All => Self::ALL.into(),
             Self::Global => "global".into(),
             Self::Project(id) => id.to_string(),
+        }
+    }
+}
+
+impl From<Area> for String {
+    fn from(area: Area) -> Self {
+        area.key()
+    }
+}
+
+impl TryFrom<String> for Area {
+    type Error = &'static str;
+
+    fn try_from(key: String) -> Result<Self, Self::Error> {
+        match key.as_str() {
+            Self::ALL => Ok(Self::All),
+            "global" => Ok(Self::Global),
+            id => id.parse().map(Self::Project).map_err(|_| "it is no area"),
         }
     }
 }

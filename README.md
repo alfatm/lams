@@ -2,8 +2,8 @@
 
 Local-first Agent Memory Server: what coding agents learn about a project, kept on your own machine.
 
-Work in progress. Agents reach it over MCP, programs over HTTP, and you by the command line. There is no synchronization
-between hosts yet. **Do not store secrets in it**: the filter knows common shapes only.
+Work in progress. Agents reach it over MCP, programs over HTTP, and you by the command line. Hosts exchange their
+memories directly, without a server in the middle. **Do not store secrets in it**: the filter knows common shapes only.
 
 ## Install
 
@@ -116,12 +116,56 @@ tokens are sent in the clear.
 - Under `/v1` and `/health` the tools answer with the same JSON envelope as the command line. The status follows its error: 400 for what to correct,
   401, 403, 404, 409 for conflicts and unclear projects, 410 for a forgotten memory, 503 without the database.
 
+### Several hosts
+
+Each host has its own complete database and works alone. Two hosts that can reach each other, over NetBird for example, make
+their memories equal in the background. Only one of them has to be reachable: the other calls, and both get what they lack.
+
+```sh
+# On the host that can be reached. 100.64.0.2 stands for its address in the private network.
+lams serve --peers 100.64.0.2:5444
+lams peer pair laptop --all                    # prints a code for one host, valid for ten minutes
+# On the other one
+lams peer add https://100.64.0.2:5444 --name nas --code <code> --all
+lams sync now                                  # the first exchange, at once
+lams serve                                     # goes on by itself, every 60 seconds
+```
+
+| What | How |
+|---|---|
+| What is shared | what **both** sides name: `--project <id>`, `--global` or `--all`. More with `lams principal grant <peer>`. The project of a repository has the same id on every host, `lams project show` prints it |
+| One way only | `--level read` gives the other host ours and takes nothing from it |
+| What stays at home | memories of a single session, the quarantine, principals, tokens, the audit, bindings made by hand |
+| Without the network | nothing changes for the agents. The next exchange goes on where the last one stopped |
+| Interval | `lams serve --sync-every <seconds>`. A host that does not answer is tried less often, at the latest every five minutes |
+| Shutting a host out | `lams principal revoke <peer>`, at once. What it has already got stays there |
+| A new key, or a revoked host back again | `lams peer pair` with the same name, then `peer add` |
+| Versions | both need a `lams` that speaks the same version of the exchange; otherwise it stops with `protocol_mismatch` and loses nothing |
+
+A project that was bound by hand has to be bound on the other host too: `lams project bind --project <id>`.
+
+`lams sync status` shows for each peer how many changes are still to get and to give, the last error, and what needs you:
+
+| In the answer | Means |
+|---|---|
+| `conflicts` | written on both hosts at once: `lams revise` with every current revision |
+| `topics_with_several_memories` | both hosts have answered one question: revise one memory, forget the others |
+| `refused` | kept on the other host only, with the reason. `lams sync now --full` tries again |
+| `quarantined` | wait in `lams quarantine list` |
+
+Forgetting reaches the other host with the next exchange, and a restored backup does not bring a text back once it has
+exchanged with a host that knows better. A host that is switched off or shut out keeps its copy: nobody can erase that
+from here. After restoring a backup look at `lams principal list` first: a peer revoked since then is let in again.
+
+The key of a host is in `node.pem`. Do not copy it to another one.
+
 ### Settings
 
 | File in `~/.config/lams` | Holds |
 |---|---|
 | `config.json` | `{"database_url": "postgres://…"}`, used without `--database-url` and `LAMS_DATABASE_URL` |
 | `tokens/<name>` | the token of the principal that `--as <name>` stands for |
+| `node.pem` | the key by which other hosts know this one, made with the first pairing |
 
 Files that other users can read are refused (`chmod 600`). `LAMS_CONFIG_DIR` moves the directory.
 

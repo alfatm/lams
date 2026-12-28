@@ -57,7 +57,7 @@ pub fn token_path(directory: &Path, principal: &str) -> Result<PathBuf> {
 }
 
 /// Passwords and tokens are for one user. A file that others can read is refused, as SSH does with its keys.
-fn private_file(path: &Path) -> Result<Option<String>> {
+pub(crate) fn private_file(path: &Path) -> Result<Option<String>> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

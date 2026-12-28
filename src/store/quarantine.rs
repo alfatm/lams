@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::Store;
 use super::audit::Event;
-use super::transfer::{Judge, Merged, merge};
+use super::transfer::{Judge, Merged, gap, merge};
 use crate::archive::MemoryRecord;
 use crate::memory::Revision;
 use crate::{Error, Result};
@@ -128,8 +128,10 @@ impl Store {
         }
         let mut events = Vec::new();
         let merged = merge(&mut tx, &record, "accept", judge, &mut events).await?;
-        if let Merged::Refused(error) = merged {
-            return Err(error);
+        match merged {
+            Merged::Refused(error) => return Err(error),
+            Merged::Gap => return Err(gap()),
+            _ => {}
         }
         settle(&mut tx, id).await?;
         self.record_all(&mut tx, events).await?;

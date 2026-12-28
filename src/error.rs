@@ -82,6 +82,22 @@ pub enum Error {
     Forbidden { name: String, needs: String },
     #[error("the token is missing, unknown or revoked; ask the owner of the memory for a new one")]
     TokenRefused,
+    #[error("cannot reach {url}: {reason}")]
+    PeerUnreachable { url: String, reason: String },
+    #[error("the other host answered {code}: {message}")]
+    PeerRefused { code: String, message: String },
+    #[error(
+        "this host does not know your key: it was never paired, was revoked or has a new key. Its owner runs `lams peer \
+         pair` again"
+    )]
+    PeerUnknown,
+    #[error("the pairing code is unknown, expired or used by another host; ask for a new one with `lams peer pair`")]
+    PairingRefused,
+    #[error(
+        "the hosts speak different versions of the synchronization, {here} and {there}; install the same version of \
+         lams on both. Nothing was exchanged, and nothing is lost"
+    )]
+    ProtocolMismatch { here: u64, there: u64 },
     #[error("the audit does not match: {0}. Do not trust these memories until it is clear who changed them")]
     AuditBroken(String),
     #[error("the model of meanings is unavailable: {0}")]
@@ -154,6 +170,11 @@ impl Error {
             Self::DatabaseUnavailable(_) => "database_unavailable",
             Self::Forbidden { .. } => "forbidden",
             Self::TokenRefused => "token_refused",
+            Self::PeerUnreachable { .. } => "peer_unreachable",
+            Self::PeerRefused { .. } => "peer_refused",
+            Self::PeerUnknown => "peer_unknown",
+            Self::PairingRefused => "pairing_refused",
+            Self::ProtocolMismatch { .. } => "protocol_mismatch",
             Self::AuditBroken(_) => "audit_broken",
             Self::ModelUnavailable(_) => "model_unavailable",
             Self::WrongServer(_) => "wrong_server",

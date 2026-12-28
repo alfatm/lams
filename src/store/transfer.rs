@@ -53,10 +53,15 @@ pub struct Elsewhere {
 }
 
 pub(super) enum Merged {
-    Added { is_new: bool, revisions: usize },
+    Added {
+        is_new: bool,
+        revisions: usize,
+    },
     Forgotten,
     Unchanged,
     Quarantined,
+    /// It builds on revisions that are neither here nor in the record.
+    Gap,
     Refused(Error),
 }
 
@@ -137,6 +142,7 @@ impl Store {
                 Merged::Forgotten => done.forgotten += 1,
                 Merged::Unchanged => done.unchanged += 1,
                 Merged::Quarantined => done.quarantined += 1,
+                Merged::Gap => done.refuse(memory.id, &gap()),
                 Merged::Refused(error) => done.refuse(memory.id, &error),
             }
         }
@@ -168,11 +174,8 @@ async fn merge_project(
         return Ok(());
     }
     let project = Project { id: record.id, name: record.name.clone() };
-    let is_new = insert_project(tx, &project).await?;
-    if is_new {
-        done.projects += 1;
-        events.push(Event { project: Some(project.id), ..Event::new("project_add") });
-    }
+    let is_new = add_project(tx, &project, events).await?;
+    done.projects += usize::from(is_new);
     for remote in &record.remotes {
         let is_new = insert_alias(tx, "remote", remote, project.id).await?;
         if is_new {
@@ -197,6 +200,19 @@ async fn merge_project(
     Ok(())
 }
 
+/// Whether it is new.
+pub(super) async fn add_project(
+    tx: &mut PgTransaction<'_>,
+    project: &Project,
+    events: &mut Vec<Event>,
+) -> Result<bool> {
+    let is_new = insert_project(tx, project).await?;
+    if is_new {
+        events.push(Event { project: Some(project.id), ..Event::new("project_add") });
+    }
+    Ok(is_new)
+}
+
 /// Adds the revisions that are not here yet. Those written apart stay side by side as a conflict; a forgotten
 /// memory stays forgotten, whichever side forgot it.
 pub(super) async fn merge(
@@ -213,6 +229,7 @@ pub(super) async fn merge(
     };
     let (is_new, revisions) = match news {
         News::None => return Ok(Merged::Unchanged),
+        News::Gap => return Ok(Merged::Gap),
         News::Forgotten { is_new } => {
             if is_new {
                 insert_memory(tx, &home(record), record.created_at).await?;
@@ -266,6 +283,10 @@ pub(super) async fn merge(
     Ok(Merged::Added { is_new, revisions: revisions.len() })
 }
 
+pub(super) fn gap() -> Error {
+    Error::invalid("record", "its history has a gap")
+}
+
 fn refuse(error: Error, about: Event, events: &mut Vec<Event>) -> Merged {
     if matches!(error, Error::SecretFound { .. }) {
         events.push(Event { result: Some(error.code()), ..about });
@@ -285,6 +306,7 @@ fn home(record: &MemoryRecord) -> Home {
 /// What a record brings that is not here yet.
 enum News<'a> {
     None,
+    Gap,
     Forgotten {
         is_new: bool,
     },
@@ -370,8 +392,12 @@ async fn news<'a>(tx: &mut PgTransaction<'_>, record: &'a MemoryRecord) -> Resul
         .await?
         .into_iter()
         .collect();
+    let named = record.revisions.iter().flat_map(|revision| &revision.parents);
+    if named.into_iter().any(|parent| !all_here.contains(parent) && !ids.contains(parent)) {
+        return Ok(Ok(News::Gap));
+    }
     let Some(revisions) = after_parents(&record.revisions, &all_here) else {
-        return refused("its history has a gap, a loop or a repetition");
+        return refused("its history has a loop or a repetition");
     };
     Ok(Ok(if revisions.is_empty() { News::None } else { News::Revisions { is_new, revisions } }))
 }

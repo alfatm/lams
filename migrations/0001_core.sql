@@ -99,7 +99,8 @@ CREATE INDEX quarantine_memory ON quarantine (memory_id);
 CREATE TABLE principal (
     id         uuid PRIMARY KEY,
     name       text NOT NULL UNIQUE,
-    token_hash text NOT NULL UNIQUE,
+    -- None for another host, which shows its key instead.
+    token_hash text UNIQUE,
     created_at timestamptz NOT NULL DEFAULT now(),
     revoked_at timestamptz
 );
@@ -110,6 +111,45 @@ CREATE TABLE access_grant (
     area         text NOT NULL,
     level        text NOT NULL CHECK (level IN ('read', 'write')),
     PRIMARY KEY (principal_id, area)
+);
+
+-- Another host with a LAMS of its own. Its grants say what it gets (read) and what is taken from it (write).
+CREATE TABLE peer (
+    principal_id    uuid PRIMARY KEY REFERENCES principal (id),
+    -- Of its certificate. None until it has used its code.
+    fingerprint     text UNIQUE,
+    -- None when it is the other one that calls.
+    url             text,
+    code_hash       text UNIQUE,
+    code_expires_at timestamptz,
+    last_contact_at timestamptz,
+    last_sync_at    timestamptz,
+    last_error      text
+);
+
+-- How far two hosts have read each other's logs. A place in a log is a number and the hash there: after a restored
+-- backup the number may come again, the hash does not.
+CREATE TABLE peer_cursor (
+    principal_id uuid NOT NULL REFERENCES peer (principal_id),
+    -- `global` or the id of a project.
+    area         text NOT NULL,
+    -- What we have of its log, and how many changes it had after that.
+    read_seq     bigint NOT NULL DEFAULT 0,
+    read_hash    text NOT NULL DEFAULT '',
+    read_left    bigint NOT NULL DEFAULT 0,
+    -- What it has of ours.
+    given_seq    bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (principal_id, area)
+);
+
+-- Memories of a peer that could not be taken. They are kept there only.
+CREATE TABLE peer_refusal (
+    principal_id uuid NOT NULL REFERENCES peer (principal_id),
+    memory_id    uuid NOT NULL,
+    code         text NOT NULL,
+    message      text NOT NULL,
+    at           timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (principal_id, memory_id)
 );
 
 -- No references: an entry outlives what it tells about. No texts of memories, for the same reason.
@@ -128,6 +168,8 @@ CREATE TABLE audit (
     digest       text,
     hash         text NOT NULL
 );
+-- The log is also what other hosts read the changes from.
+CREATE INDEX audit_project ON audit (project_id, seq);
 
 -- One row: the end of the chain. Its lock puts the writers of the log in a line.
 CREATE TABLE audit_head (

@@ -76,10 +76,21 @@ impl Store {
         Ok(())
     }
 
-    async fn set_grant(&self, tx: &mut PgTransaction<'_>, name: &str, area: Area, level: Option<Level>) -> Result<()> {
+    pub(super) async fn set_grant(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        name: &str,
+        area: Area,
+        level: Option<Level>,
+    ) -> Result<()> {
         let principal = lock_principal(tx, name).await?;
         if let Area::Project(id) = area {
-            project_by_id(tx, id).await?.ok_or(Error::ProjectNotFound(id))?;
+            let known = project_by_id(tx, id).await?.is_some();
+            // Another host may be the one that brings the project.
+            let is_peer = is_peer(tx, principal).await?;
+            if !known && !is_peer {
+                return Err(Error::ProjectNotFound(id));
+            }
         }
         sqlx::query("DELETE FROM access_grant WHERE principal_id = $1 AND area = $2")
             .bind(principal)
@@ -160,6 +171,14 @@ impl Store {
         .await?;
         Ok(levels.iter().any(|granted| level == Level::Read || granted == Level::Write.as_str()))
     }
+}
+
+async fn is_peer(tx: &mut PgTransaction<'_>, principal: Uuid) -> Result<bool> {
+    let is_peer = sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM peer WHERE principal_id = $1)")
+        .bind(principal)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(is_peer)
 }
 
 async fn lock_principal(tx: &mut PgTransaction<'_>, name: &str) -> Result<Uuid> {

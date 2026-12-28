@@ -1,6 +1,7 @@
 //! The door for the programs of this host: REST and MCP over HTTP, with one check of the token before both.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,8 +21,9 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::config::{Access, LazyStore};
 use crate::error::without_secrets;
+use crate::peer::{self, Identity};
 use crate::tools::{Tools, envelope, list};
-use crate::{Error, Result, mcp};
+use crate::{Error, Result, mcp, sync};
 
 /// The largest memory, even with every letter escaped.
 const BODY_MAX: usize = 256 * 1024;
@@ -42,17 +44,39 @@ async fn sign_in(store: &LazyStore, headers: &HeaderMap) -> Result<Tools> {
     Ok(Tools::new(own, None, header("lams-session").map(str::to_owned)))
 }
 
+/// How this host keeps up with the others.
+#[derive(Debug, Clone)]
+pub struct Syncing {
+    /// Where the others can call; without it only this host calls them.
+    pub listen: Option<SocketAddr>,
+    pub every: Duration,
+    /// Holds the key of this host.
+    pub directory: PathBuf,
+}
+
 /// Until the process is asked to end; what has begun may finish.
-pub async fn serve(address: SocketAddr, access: Access) -> Result<()> {
+pub async fn serve(address: SocketAddr, access: Access, syncing: Syncing) -> Result<()> {
     if !address.ip().is_loopback() {
         return Err(Error::invalid("listen", "it is not a loopback address, and the tokens are sent in the clear"));
     }
     let failed = |error: std::io::Error| Error::invalid("listen", error.to_string());
     let listener = TcpListener::bind(address).await.map_err(failed)?;
     let mut terminated = signal(SignalKind::terminate()).map_err(failed)?;
-    eprintln!("{}", json!({ "listening": listener.local_addr().map_err(failed)? }));
+    let store = Arc::new(LazyStore::new(access));
+    let (arrived, arrivals) = tokio::sync::mpsc::channel(1);
+    let mut said = json!({ "listening": listener.local_addr().map_err(failed)? });
+    if let Some(address) = syncing.listen {
+        let listener = peer::listen(address).await?;
+        let identity = Identity::of(&syncing.directory)?;
+        said["peers"] = json!(listener.local_addr().map_err(failed)?);
+        let router = sync::router(store.clone(), arrived.clone());
+        tokio::spawn(async move { peer::serve(listener, &identity, router).await });
+    }
+    eprintln!("{said}");
+    tokio::spawn(sync::keep_up(store.clone(), syncing.directory, syncing.every, arrived));
+    tokio::spawn(sync::understand(store.clone(), arrivals));
     let (end, ended) = tokio::sync::oneshot::channel::<()>();
-    let router = router(address, Arc::new(LazyStore::new(access)));
+    let router = router(address, store);
     let serving = axum::serve(listener, router).with_graceful_shutdown(async { _ = ended.await });
     let asked_to_end = async move {
         tokio::select! {
@@ -118,10 +142,10 @@ async fn health(State(store): State<Arc<LazyStore>>) -> Response {
 }
 
 /// The envelope tells the whole story; the status is for clients that look at nothing else.
-fn answer(result: &Result<Value>) -> Response {
+pub(crate) fn answer(result: &Result<Value>) -> Response {
     let status = result.as_ref().map_or_else(status, |_| StatusCode::OK);
     let mut response = (status, [(CONTENT_TYPE, "application/json")], envelope(result).to_string()).into_response();
-    if status == StatusCode::UNAUTHORIZED {
+    if matches!(result, Err(Error::TokenRefused)) {
         response.headers_mut().insert(WWW_AUTHENTICATE, axum::http::HeaderValue::from_static("Bearer"));
     }
     response
@@ -129,14 +153,15 @@ fn answer(result: &Result<Value>) -> Response {
 
 fn status(error: &Error) -> StatusCode {
     match error {
-        Error::TokenRefused => StatusCode::UNAUTHORIZED,
+        Error::TokenRefused | Error::PeerUnknown | Error::PairingRefused => StatusCode::UNAUTHORIZED,
         Error::Forbidden { .. } => StatusCode::FORBIDDEN,
         Error::NotFound(_) | Error::ProjectNotFound(_) => StatusCode::NOT_FOUND,
         Error::Forgotten(_) => StatusCode::GONE,
         Error::RevisionConflict { .. }
         | Error::TopicTaken { .. }
         | Error::ProjectAmbiguous { .. }
-        | Error::ProjectUnresolved { .. } => StatusCode::CONFLICT,
+        | Error::ProjectUnresolved { .. }
+        | Error::ProtocolMismatch { .. } => StatusCode::CONFLICT,
         Error::NotEnglish { .. }
         | Error::SecretFound { .. }
         | Error::InjectionFound { .. }
