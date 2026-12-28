@@ -1,0 +1,11 @@
+name: Setup
+description: The compiler and the tools that the justfile calls
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+    - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+      with:
+        tool: just@1.59.0,cargo-nextest@0.9.152
