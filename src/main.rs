@@ -203,7 +203,8 @@ async fn main() -> ExitCode {
 
 /// With the model, for the commands that read or write meanings: loading it takes a moment.
 async fn open_with_model(options: PgConnectOptions) -> Result<Store> {
-    let model = Model::load(&model::directory()?);
+    let directory = model::directory().map_err(|error| error.to_string());
+    let model = directory.and_then(|directory| Model::load(&directory));
     Ok(Store::open(options).await?.with_model(model))
 }
 
@@ -242,7 +243,7 @@ async fn run(cli: Cli) -> Result<Value> {
             let query = Query { text: args.query, limit: args.limit.into(), kinds: args.kinds, session: args.session };
             Ok(json!(store.search(&Place::of(directory).await?, &query).await?))
         }
-        Command::Reindex => Ok(json!({ "indexed": open_with_model(options()?).await?.reindex().await? })),
+        Command::Reindex => Ok(json!(open_with_model(options()?).await?.reindex().await?)),
         Command::Model(ModelCommand::Install { from }) => {
             let directory = model::directory()?;
             model::install(&directory, from.as_deref())?;

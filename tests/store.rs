@@ -8,7 +8,7 @@ use std::str::FromStr;
 use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
 use lams::model::{DIMENSIONS, Embed, Model};
 use lams::project::Place;
-use lams::store::search::{Found, Query};
+use lams::store::search::{Found, Query, Reindexed};
 use lams::store::{Binding, Store};
 use lams::{Error, Result};
 use sqlx::postgres::PgConnectOptions;
@@ -183,7 +183,7 @@ async fn a_search_shows_only_what_its_place_may_see() {
     // The misspelled word goes another way, and must respect the same limits.
     assert_eq!(titles(&store, &on("side"), "lantren").await, set(&shared));
     let with_model = store.clone().with_model(Ok(Model::new(Letters)));
-    assert_eq!(with_model.reindex().await.unwrap(), 7);
+    assert_eq!(with_model.reindex().await.unwrap(), Reindexed { indexed: 7, failed: 0 });
     assert_eq!(titles(&with_model, &on("side"), "zzz").await, set(&shared));
     let query = Query { text: "lantern".into(), limit: 50, session: Some("s1".into()), ..Query::default() };
     let found = store.search(&on("side"), &query).await.unwrap();
@@ -227,13 +227,80 @@ async fn a_search_without_meanings_says_so_and_a_reindex_brings_them() {
     let partial = search(&store, &place, "start").await;
     assert_eq!(partial.results.len(), 1);
     assert!(partial.degraded.unwrap().contains("lams reindex"));
-    assert_eq!(store.reindex().await.unwrap(), 1);
-    assert_eq!(store.reindex().await.unwrap(), 0);
+    assert_eq!(store.reindex().await.unwrap(), Reindexed { indexed: 1, failed: 0 });
+    assert_eq!(store.reindex().await.unwrap(), Reindexed::default());
     assert_eq!(search(&store, &place, "start").await.degraded, None);
 
     // With the model at hand a new text gets its meaning at once.
     retitle(&store, saved.id, saved.revision, "Restart").await.unwrap();
     assert_eq!(search(&store, &place, "start").await.degraded, None);
+}
+
+/// Waits as a large text makes it wait, and fails on one word.
+struct Slow;
+
+impl Embed for Slow {
+    fn embed(&self, text: &str) -> std::result::Result<Vec<f32>, String> {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        if text.contains("poison") { Ok(vec![f32::NAN; DIMENSIONS]) } else { Letters.embed(text) }
+    }
+}
+
+#[tokio::test]
+async fn a_failing_model_takes_nothing_but_the_meaning() {
+    let (_, store) = database().await;
+    let store = store.with_model(Ok(Model::new(Slow)));
+    let place = remote("host/acme/api");
+    let saved = store.save(&place, &Scope::Project, &draft("The poison")).await.unwrap();
+    store.save(&place, &Scope::Project, &draft("The cure")).await.unwrap();
+    let found = search(&store, &place, "poison").await;
+    assert_eq!(found.results[0].id, saved.id);
+    assert!(found.degraded.unwrap().contains("by words only"));
+    assert_eq!(store.reindex().await.unwrap(), Reindexed { indexed: 0, failed: 1 });
+}
+
+#[tokio::test]
+async fn nobody_waits_for_the_model_and_a_search_shows_no_replaced_text() {
+    let (_, store) = database().await;
+    let slow = store.clone().with_model(Ok(Model::new(Slow)));
+    let place = remote("host/acme/api");
+    let saved = store.save(&place, &Scope::Project, &draft("Old lantern")).await.unwrap();
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(250));
+
+    let (found, revised) = tokio::join!(search(&slow, &place, "lantern"), async {
+        pause().await;
+        retitle(&store, saved.id, saved.revision, "New candle").await.unwrap()
+    });
+    assert!(found.results.iter().all(|hit| hit.title != "Old lantern"), "{found:?}");
+
+    let started = std::time::Instant::now();
+    let (late, waited) = tokio::join!(retitle(&slow, saved.id, revised.revision, "Newer candle"), async {
+        pause().await;
+        store.forget(saved.id, revised.revision).await.unwrap();
+        started.elapsed()
+    });
+    assert!(waited.as_millis() < 650, "{waited:?}");
+    assert_eq!(late.unwrap_err().code(), "forgotten");
+}
+
+#[tokio::test]
+async fn any_query_gets_an_answer() {
+    let (_, store) = database().await;
+    let place = remote("host/acme/api");
+    let long = Draft { content: "word1 word2. ".repeat(2500), ..draft("Long") };
+    store.save(&place, &Scope::Project, &long).await.unwrap();
+    let many: String = (0..150_000).map(|n| format!("word{n} ")).collect();
+    let started = std::time::Instant::now();
+    for text in ["the", "!?", "a & | ! <-> :*", "it's \"quoted", "a\0b", "🦀", "где токен", &many] {
+        search(&store, &place, text).await;
+    }
+    assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
+    for query in [
+        Query { text: " \n".into(), ..Query::default() },
+        Query { text: "x".into(), session: Some("a\0b".into()), ..Query::default() },
+    ] {
+        assert_eq!(store.search(&place, &query).await.unwrap_err().code(), "invalid");
+    }
 }
 
 /// A plan that pgrust refuses, or a plan that changes the answer.

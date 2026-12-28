@@ -10,10 +10,10 @@ use sqlx::PgTransaction;
 use uuid::Uuid;
 
 use super::{Store, resolve};
-use crate::memory::Kind;
+use crate::memory::{Kind, Scope};
 use crate::project::Place;
 use crate::rank::{Lanes, Term, merge};
-use crate::{Error, Result, model, words};
+use crate::{Error, Result, gate, model, words};
 
 pub const LIMIT_MAX: usize = 50;
 /// A longer query is a text, and its rare words are among the first ones anyway.
@@ -69,18 +69,26 @@ pub struct Hit {
 
 /// The current revisions that a place may see: `$1` project, `$2` branch, `$3` session, `$4` types.
 macro_rules! visible {
-    ($select:literal, $rest:literal) => {
+    ($select:literal, $join:literal, $rest:literal) => {
         concat!(
             "SELECT ",
             $select,
-            " FROM revision r JOIN memory_head h ON h.revision_id = r.id JOIN memory m ON m.id = r.memory_id \
-             WHERE m.forgotten_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > now()) \
+            " FROM revision r JOIN memory_head h ON h.revision_id = r.id JOIN memory m ON m.id = r.memory_id ",
+            $join,
+            " WHERE m.forgotten_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > now()) \
              AND (m.scope = 'global' OR (m.project_id = $1 AND (m.scope = 'project' \
              OR (m.scope = 'branch' AND m.scope_key = $2) OR (m.scope = 'session' AND m.scope_key = $3)))) \
              AND ($4::text[] IS NULL OR r.type = ANY($4)) ",
             $rest
         )
     };
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Reindexed {
+    pub indexed: u64,
+    /// The model could not read them. Words still find them.
+    pub failed: u64,
 }
 
 struct Viewer<'a> {
@@ -98,36 +106,36 @@ macro_rules! bind_viewer {
 
 impl Store {
     pub async fn search(&self, place: &Place, query: &Query) -> Result<Found> {
-        let (lanes, degraded) = self.lanes(place, query).await?;
-        let merged = merge(&lanes, query.limit.min(LIMIT_MAX));
-        let results = self.hits(&merged.best, &query.text).await?;
-        Ok(Found { results, weak: merged.weak, degraded })
-    }
-
-    /// What each way of searching finds, before the merge.
-    async fn lanes(&self, place: &Place, query: &Query) -> Result<(Lanes, Option<String>)> {
         if query.text.trim().is_empty() {
             return Err(Error::invalid("query", "it is empty"));
         }
+        if let Some(session) = &query.session {
+            gate::check_scope(&Scope::Session(session.clone()))?;
+        }
+        // Before the transaction: the model takes its time, and nobody should wait for it.
+        let meaning = match &self.model {
+            Ok(model) => model.embed_query(&query.text).await.map_err(|error| error.to_string()),
+            Err(reason) => Err(reason.clone()),
+        };
         let mut tx = self.pool.begin().await?;
-        let kinds = (!query.kinds.is_empty()).then(|| query.kinds.iter().map(|kind| kind.as_str()).collect());
         let viewer = Viewer {
             project: resolve(&mut tx, place).await?.id,
             branch: place.branch.as_deref(),
             session: query.session.as_deref(),
-            kinds,
+            kinds: (!query.kinds.is_empty()).then(|| query.kinds.iter().map(|kind| kind.as_str()).collect()),
         };
-        let total =
-            bind_viewer!(sqlx::query_scalar::<_, i64>(visible!("count(*)", "")), viewer).fetch_one(&mut *tx).await?;
+        let total = bind_viewer!(sqlx::query_scalar::<_, i64>(visible!("count(*)", "", "")), viewer)
+            .fetch_one(&mut *tx)
+            .await?;
         let mut lanes = Lanes { total, ..Lanes::default() };
-        for (word, stem) in query_stems(&mut tx, &query.text).await? {
-            let term = by_word(&mut tx, &viewer, &stem).await?;
-            let term = if term.found == 0 { by_misspelled_word(&mut tx, &viewer, &word).await? } else { term };
+        let stems = query_stems(&mut tx, &query.text).await?;
+        for (word, stem) in &stems {
+            let term = by_word(&mut tx, &viewer, stem).await?;
+            let term = if term.found == 0 { by_misspelled_word(&mut tx, &viewer, word).await? } else { term };
             lanes.terms.push(term);
         }
-        let degraded = match &self.model {
-            Ok(model) => {
-                let meaning = model.embed_query(&query.text).await?;
+        let degraded = match meaning {
+            Ok(meaning) => {
                 lanes.meaning = by_meaning(&mut tx, &viewer, meaning).await?;
                 let missing = total - with_meaning(&mut tx, &viewer).await?;
                 (missing > 0)
@@ -135,43 +143,25 @@ impl Store {
             }
             Err(reason) => Some(format!("searched by words only, not by meaning: {reason}")),
         };
+        let merged = merge(&lanes, query.limit.min(LIMIT_MAX));
+        let words: Vec<&str> = stems.iter().map(|(word, _)| word.as_str()).collect();
+        let results = hits(&mut tx, &viewer, &merged.best, &words).await?;
         // It may have created the project of the place.
         tx.commit().await?;
-        Ok((lanes, degraded))
+        Ok(Found { weak: merged.weak && !results.is_empty(), results, degraded })
     }
 
-    async fn hits(&self, best: &[Uuid], query: &str) -> Result<Vec<Hit>> {
-        let conflicts = sqlx::query_scalar::<_, Uuid>(
-            "SELECT h.memory_id FROM memory_head h JOIN revision r ON r.memory_id = h.memory_id \
-             WHERE r.id = ANY($1) GROUP BY h.memory_id HAVING count(DISTINCT h.revision_id) > 1",
-        )
-        .bind(best)
-        .fetch_all(&self.pool)
-        .await?;
-        let rows = sqlx::query_as::<_, HitRow>(
-            "SELECT m.id, r.id AS revision, r.type AS kind, r.title, r.content, m.scope, r.topic_key, \
-             r.source ->> 'file' AS file, r.author, r.created_at, r.pinned, \
-             coalesce(r.review_at <= now(), false) AS review_due, \
-             m.id = ANY($2) AS conflict \
-             FROM revision r JOIN memory m ON m.id = r.memory_id WHERE r.id = ANY($1)",
-        )
-        .bind(best)
-        .bind(conflicts)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut rows: HashMap<Uuid, HitRow> = rows.into_iter().map(|row| (row.revision, row)).collect();
-        let query = words::plain(query);
-        // A memory forgotten a moment ago is just not there.
-        Ok(best.iter().filter_map(|id| rows.remove(id)).map(|row| row.into_hit(&query)).collect())
-    }
-
-    /// Gives a meaning to the revisions that have none for the present model, and tells how many.
-    pub async fn reindex(&self) -> Result<u64> {
+    /// Gives a meaning to the revisions that have none for the present model.
+    pub async fn reindex(&self) -> Result<Reindexed> {
         let model = self.model.as_ref().map_err(|reason| Error::ModelUnavailable(reason.clone()))?;
-        let mut done = 0;
+        let mut done = Reindexed::default();
         let mut after = Uuid::nil();
         while let Some((id, title, content)) = self.next_without_meaning(after).await? {
-            let meaning = model.embed_memory(&title, &content).await?;
+            after = id;
+            let Ok(meaning) = model.embed_memory(&title, &content).await else {
+                done.failed += 1;
+                continue;
+            };
             let mut tx = self.pool.begin().await?;
             // Not if the text was forgotten meanwhile.
             let still = sqlx::query_scalar::<_, Uuid>("SELECT id FROM revision WHERE id = $1 FOR KEY SHARE")
@@ -179,10 +169,9 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?;
             if still.is_some() {
-                done += insert_meaning(&mut tx, id, meaning).await?;
+                done.indexed += insert_meaning(&mut tx, id, meaning).await?;
             }
             tx.commit().await?;
-            after = id;
         }
         Ok(done)
     }
@@ -211,6 +200,33 @@ pub(super) async fn insert_meaning(tx: &mut PgTransaction<'_>, revision: Uuid, m
     .execute(&mut **tx)
     .await?;
     Ok(inserted.rows_affected())
+}
+
+/// Looked up under the same conditions as the lanes: since then a memory may have been revised or forgotten.
+async fn hits(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>, best: &[Uuid], words: &[&str]) -> Result<Vec<Hit>> {
+    let conflicts = sqlx::query_scalar::<_, Uuid>(
+        "SELECT h.memory_id FROM memory_head h JOIN revision r ON r.memory_id = h.memory_id \
+         WHERE r.id = ANY($1) GROUP BY h.memory_id HAVING count(DISTINCT h.revision_id) > 1",
+    )
+    .bind(best)
+    .fetch_all(&mut **tx)
+    .await?;
+    let rows = bind_viewer!(
+        sqlx::query_as::<_, HitRow>(visible!(
+            "m.id, r.id AS revision, r.type AS kind, r.title, r.content, m.scope, r.topic_key, \
+             r.source ->> 'file' AS file, r.author, r.created_at, r.pinned, \
+             coalesce(r.review_at <= now(), false) AS review_due, m.id = ANY($6) AS conflict",
+            "",
+            "AND r.id = ANY($5)"
+        )),
+        viewer
+    )
+    .bind(best)
+    .bind(conflicts)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut rows: HashMap<Uuid, HitRow> = rows.into_iter().map(|row| (row.revision, row)).collect();
+    Ok(best.iter().filter_map(|id| rows.remove(id)).map(|row| row.into_hit(words)).collect())
 }
 
 /// The words of the query that mean something, each with its stem.
@@ -243,6 +259,7 @@ async fn by_word(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>, stem: &str) ->
     let rows = bind_viewer!(
         sqlx::query_as::<_, (Uuid, f32, i64)>(visible!(
             "r.id, ts_rank('{0.1, 0.4, 0.7, 1}', r.stems, $5::tsquery) AS rank, count(*) OVER ()",
+            "",
             "AND r.stems @@ $5::tsquery ORDER BY rank DESC, r.id LIMIT $6"
         )),
         viewer
@@ -263,6 +280,7 @@ async fn by_misspelled_word(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>, wor
     let rows = bind_viewer!(
         sqlx::query_as::<_, (Uuid, f32, i64)>(visible!(
             "r.id, word_similarity($5, r.words) AS rank, count(*) OVER ()",
+            "",
             "AND $5 <% r.words ORDER BY rank DESC, r.id LIMIT $6"
         )),
         viewer
@@ -276,15 +294,11 @@ async fn by_misspelled_word(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>, wor
 
 async fn by_meaning(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>, meaning: Vec<f32>) -> Result<Vec<(Uuid, f32)>> {
     let rows = bind_viewer!(
-        sqlx::query_as::<_, (Uuid, f64)>(
-            "SELECT r.id, 1 - (e.meaning <=> $5::real[]::vector) AS likeness \
-             FROM embedding e JOIN revision r ON r.id = e.revision_id JOIN memory_head h ON h.revision_id = r.id \
-             JOIN memory m ON m.id = r.memory_id \
-             WHERE e.model = $6 AND m.forgotten_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > now()) \
-             AND (m.scope = 'global' OR (m.project_id = $1 AND (m.scope = 'project' \
-             OR (m.scope = 'branch' AND m.scope_key = $2) OR (m.scope = 'session' AND m.scope_key = $3)))) \
-             AND ($4::text[] IS NULL OR r.type = ANY($4)) ORDER BY likeness DESC, r.id LIMIT $7"
-        ),
+        sqlx::query_as::<_, (Uuid, f64)>(visible!(
+            "r.id, 1 - (e.meaning <=> $5::real[]::vector) AS likeness",
+            "JOIN embedding e ON e.revision_id = r.id AND e.model = $6",
+            "ORDER BY likeness DESC, r.id LIMIT $7"
+        )),
         viewer
     )
     .bind(meaning)
@@ -299,7 +313,8 @@ async fn with_meaning(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>) -> Result
     let count = bind_viewer!(
         sqlx::query_scalar::<_, i64>(visible!(
             "count(*)",
-            "AND r.id IN (SELECT e.revision_id FROM embedding e WHERE e.model = $5)"
+            "JOIN embedding e ON e.revision_id = r.id AND e.model = $5",
+            ""
         )),
         viewer
     )
@@ -327,13 +342,13 @@ struct HitRow {
 }
 
 impl HitRow {
-    fn into_hit(self, query: &str) -> Hit {
+    fn into_hit(self, words: &[&str]) -> Hit {
         Hit {
             id: self.id,
             revision: self.revision,
             kind: self.kind,
             title: self.title,
-            snippet: snippet(&self.content, query),
+            snippet: snippet(&self.content, words),
             scope: self.scope,
             topic_key: self.topic_key,
             file: self.file,
@@ -347,8 +362,7 @@ impl HitRow {
 }
 
 /// The part of the content that starts with the sentence sharing most words with the query.
-fn snippet(content: &str, query: &str) -> String {
-    let wanted: Vec<&str> = query.split(' ').filter(|word| word.len() > 3).collect();
+fn snippet(content: &str, wanted: &[&str]) -> String {
     let mut best = (0, 0);
     let mut start = 0;
     for sentence in content.split_inclusive(['.', '\n', '!', '?']) {
@@ -377,12 +391,12 @@ mod tests {
     #[test]
     fn a_snippet_shows_the_sentence_asked_about_and_stays_short() {
         let content = "The pool is small. Retries use jitter in\nbackoff_delay. Nothing else.";
-        assert_eq!(snippet(content, &words::plain("backoffDelay")), "…backoff_delay. Nothing else.");
+        assert_eq!(snippet(content, &["backoffdelay"]), "…backoff_delay. Nothing else.");
         assert_eq!(
-            snippet(content, "unrelated"),
+            snippet(content, &["unrelated"]),
             "The pool is small. Retries use jitter in backoff_delay. Nothing else."
         );
-        let long = snippet(&"é".repeat(1000), "x");
+        let long = snippet(&"é".repeat(1000), &["x"]);
         assert_eq!(long.chars().count(), SNIPPET_MAX_CHARS + 1);
     }
 }

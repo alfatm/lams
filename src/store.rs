@@ -224,6 +224,8 @@ impl Store {
         .bind(expected)
         .fetch_one(&mut *tx)
         .await?;
+        // The model takes its time, and nobody should wait for it. The revision itself never changes.
+        tx.commit().await?;
         let base = Draft::from(base);
         let draft = changes.apply(base.clone(), source, author);
         let written_by = |draft: &Draft| Draft { source: Source::default(), author: String::new(), ..draft.clone() };
@@ -234,6 +236,8 @@ impl Store {
         gate::check(&draft)?;
         let meaning = self.meaning(&draft).await;
         let saved = Saved { id, revision: Uuid::now_v7() };
+        let mut tx = self.pool.begin().await?;
+        expect_current(&mut tx, id, expected).await?;
         sqlx::query("DELETE FROM memory_head WHERE memory_id = $1 AND revision_id = $2")
             .bind(id)
             .bind(expected)

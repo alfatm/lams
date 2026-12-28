@@ -34,16 +34,17 @@ part of the contract:
 
 ## Search by words and by meaning, added up
 
-| On 60 held-out queries | Answer in the first 8 | MRR | Paraphrases in the first 8 |
+| On 49 held-out queries that have an answer | Answer in the first 8 | MRR | Paraphrases in the first 8 |
 |---|---|---|---|
 | words and typos | 0.67 | 0.62 | 0.20 |
 | words, typos and meaning | 0.86 | 0.78 | 0.65 |
 
-The notes and the queries were written without knowledge of the search code. The weights were chosen on the other 60
-queries, where the figures are the same. `just eval` repeats the measurement.
+The notes and the queries were written without knowledge of the search code. The weights were chosen on the other half
+of the queries, where the figures are the same. Ten more held-out queries have no answer: eight of them are marked
+`weak`. `just eval` repeats the measurement.
 
-- **Scores are added, not ranks.** Reciprocal rank fusion, the usual choice, was worse (MRR 0.65 against 0.78 on the
-  tuning half): it forgets that an exact name matched perfectly while the nearest meaning is only the least bad one.
+- **Scores are added, not ranks.** Reciprocal rank fusion, the usual choice, was worse in a single comparison (MRR 0.65
+  against 0.78 on the tuning half): it forgets that an exact name matched perfectly while the nearest meaning is only the least bad one.
 - **No answer is not recognized.** For a query that no memory answers the scores look like those of a hard paraphrase,
   so the search says `weak` instead of hiding results.
 - **The model is `bge-small-en-v1.5`**, run by a library in pure Rust: about 20 ms for a memory and 6 ms for a query,
