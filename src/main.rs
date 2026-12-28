@@ -7,7 +7,9 @@ use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use lams::error::without_secrets;
 use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
+use lams::model::{self, Model};
 use lams::project::Place;
+use lams::store::search::{LIMIT_MAX, Query};
 use lams::store::{Binding, Store};
 use lams::{Error, Result};
 use serde_json::{Value, json};
@@ -39,6 +41,13 @@ enum Command {
     Project(ProjectCommand),
     /// Save new knowledge, in English
     Save(SaveArgs),
+    /// Find memories by words, also misspelled ones, and by meaning
+    Search(SearchArgs),
+    /// Give a meaning to memories saved while the model was missing
+    Reindex,
+    /// The local model of meanings
+    #[command(subcommand)]
+    Model(ModelCommand),
     /// Show a memory with its current revision
     Get { id: Uuid },
     /// Write a new revision of a memory
@@ -49,6 +58,29 @@ enum Command {
         /// The revision you have read
         #[arg(long)]
         expected_revision: Uuid,
+    },
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    /// English words, a question or an identifier
+    query: String,
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..=LIMIT_MAX as i64))]
+    limit: u8,
+    /// Only these types
+    #[arg(long = "type", value_enum)]
+    kinds: Vec<Kind>,
+    /// Search the memories of this session too
+    #[arg(long)]
+    session: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum ModelCommand {
+    /// Download the model, about 130 MB, or take its files from a directory
+    Install {
+        #[arg(long)]
+        from: Option<PathBuf>,
     },
 }
 
@@ -169,20 +201,26 @@ async fn main() -> ExitCode {
     code
 }
 
+/// With the model, for the commands that read or write meanings: loading it takes a moment.
+async fn open_with_model(options: PgConnectOptions) -> Result<Store> {
+    let model = Model::load(&model::directory()?);
+    Ok(Store::open(options).await?.with_model(model))
+}
+
 async fn run(cli: Cli) -> Result<Value> {
-    let options = connect_options(cli.database_url.as_deref())?;
+    let options = || connect_options(cli.database_url.as_deref());
     let directory = cli.directory.as_path();
     match cli.command {
         Command::Init => {
-            Store::init(&options).await?;
+            Store::init(&options()?).await?;
             Ok(json!({ "initialized": true }))
         }
         Command::Migrate => {
-            Store::migrate(&options).await?;
+            Store::migrate(&options()?).await?;
             Ok(json!({ "migrated": true }))
         }
         Command::Project(command) => {
-            let store = Store::open(options).await?;
+            let store = Store::open(options()?).await?;
             let place = Place::of(directory).await?;
             let project = match command {
                 ProjectCommand::Show => store.resolve(&place).await?,
@@ -197,10 +235,21 @@ async fn run(cli: Cli) -> Result<Value> {
             };
             Ok(json!({ "project": project, "remote": place.remote, "path": place.path }))
         }
-        Command::Save(args) => save(&Store::open(options).await?, directory, args).await,
-        Command::Get { id } => Ok(json!(Store::open(options).await?.get(id).await?)),
+        Command::Save(args) => save(&open_with_model(options()?).await?, directory, args).await,
+        Command::Get { id } => Ok(json!(Store::open(options()?).await?.get(id).await?)),
+        Command::Search(args) => {
+            let store = open_with_model(options()?).await?;
+            let query = Query { text: args.query, limit: args.limit.into(), kinds: args.kinds, session: args.session };
+            Ok(json!(store.search(&Place::of(directory).await?, &query).await?))
+        }
+        Command::Reindex => Ok(json!({ "indexed": open_with_model(options()?).await?.reindex().await? })),
+        Command::Model(ModelCommand::Install { from }) => {
+            let directory = model::directory()?;
+            model::install(&directory, from.as_deref())?;
+            Ok(json!({ "model": model::ID, "directory": directory }))
+        }
         Command::Revise(args) => {
-            let store = Store::open(options).await?;
+            let store = open_with_model(options()?).await?;
             let place = Place::of(directory).await?;
             let changes = Changes {
                 kind: args.kind,
@@ -216,7 +265,7 @@ async fn run(cli: Cli) -> Result<Value> {
             Ok(json!(store.revise(args.id, args.expected_revision, changes, source, author).await?))
         }
         Command::Forget { id, expected_revision } => {
-            Store::open(options).await?.forget(id, expected_revision).await?;
+            Store::open(options()?).await?.forget(id, expected_revision).await?;
             Ok(json!({ "id": id, "forgotten": true }))
         }
     }

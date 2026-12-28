@@ -6,7 +6,9 @@ use std::process::Command;
 use std::str::FromStr;
 
 use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
+use lams::model::{DIMENSIONS, Embed, Model};
 use lams::project::Place;
+use lams::store::search::{Found, Query};
 use lams::store::{Binding, Store};
 use lams::{Error, Result};
 use sqlx::postgres::PgConnectOptions;
@@ -115,12 +117,123 @@ async fn whole_life(store: &Store) {
     assert_eq!(revised.expires_at, None);
     assert_eq!(revised.source.file.as_deref(), Some("src/auth.rs"));
 
+    let word = format!("lantern{}", run.simple());
+    let marked = store.save(&cloned, &Scope::Project, &draft(&word)).await.unwrap();
+    assert_eq!(search(store, &cloned, &word).await.results[0].id, marked.id);
+    let typo = word.replacen("lantern", "lantren", 1);
+    assert_eq!(search(store, &cloned, &typo).await.results[0].id, marked.id);
+    assert_eq!(search(store, &cloned, "!?").await.results[0].kind, "decision");
+    store.reindex().await.unwrap();
+
     let stale = retitle(store, first.id, first.revision, "Three").await.unwrap_err();
     assert!(matches!(stale, Error::RevisionConflict { current, .. } if current == [second.revision]));
     let stale = store.forget(first.id, first.revision).await.unwrap_err();
     assert_eq!(stale.code(), "revision_conflict");
     store.forget(first.id, second.revision).await.unwrap();
     assert_eq!(store.get(first.id).await.unwrap_err().code(), "forgotten");
+}
+
+/// Texts with the same letters mean the same to it.
+struct Letters;
+
+impl Embed for Letters {
+    fn embed(&self, text: &str) -> std::result::Result<Vec<f32>, String> {
+        let mut meaning = vec![0.0; DIMENSIONS];
+        meaning[0] = 1.0;
+        for letter in text.bytes() {
+            meaning[usize::from(letter)] += 1.0;
+        }
+        Ok(meaning)
+    }
+}
+
+async fn search(store: &Store, place: &Place, text: &str) -> Found {
+    store.search(place, &Query { text: text.into(), limit: 50, ..Query::default() }).await.unwrap()
+}
+
+async fn titles(store: &Store, place: &Place, text: &str) -> BTreeSet<String> {
+    search(store, place, text).await.results.into_iter().map(|hit| hit.title).collect()
+}
+
+#[tokio::test]
+async fn a_search_shows_only_what_its_place_may_see() {
+    let (_, store) = database().await;
+    let on = |branch: &str| Place { branch: Some(branch.into()), ..remote("host/acme/api") };
+    let other = remote("host/other/api");
+    let session = |name: &str| Scope::Session(name.into());
+    for (place, scope, title) in [
+        (&on("main"), Scope::Global, "Lantern everywhere"),
+        (&on("main"), Scope::Project, "Lantern in the project"),
+        (&on("main"), Scope::Branch("main".into()), "Lantern on main"),
+        (&on("main"), session("s1"), "Lantern in a session"),
+        (&other, Scope::Project, "Lantern of others"),
+        (&other, Scope::Branch("main".into()), "Lantern on their main"),
+    ] {
+        store.save(place, &scope, &draft(title)).await.unwrap();
+    }
+    let expired = Draft { expires_at: "2020-01-01T00:00:00Z".parse().ok(), ..draft("Lantern expired") };
+    store.save(&on("main"), &Scope::Project, &expired).await.unwrap();
+    let forgotten = store.save(&on("main"), &Scope::Project, &draft("Lantern forgotten")).await.unwrap();
+    store.forget(forgotten.id, forgotten.revision).await.unwrap();
+
+    let set = |titles: &[&str]| titles.iter().map(|title| (*title).to_owned()).collect::<BTreeSet<_>>();
+    let shared = ["Lantern everywhere", "Lantern in the project"];
+    assert_eq!(titles(&store, &on("side"), "lantern").await, set(&shared));
+    assert_eq!(titles(&store, &on("main"), "lantern").await, set(&[shared[0], shared[1], "Lantern on main"]));
+    // The misspelled word goes another way, and must respect the same limits.
+    assert_eq!(titles(&store, &on("side"), "lantren").await, set(&shared));
+    let with_model = store.clone().with_model(Ok(Model::new(Letters)));
+    assert_eq!(with_model.reindex().await.unwrap(), 7);
+    assert_eq!(titles(&with_model, &on("side"), "zzz").await, set(&shared));
+    let query = Query { text: "lantern".into(), limit: 50, session: Some("s1".into()), ..Query::default() };
+    let found = store.search(&on("side"), &query).await.unwrap();
+    assert_eq!(found.results.len(), 3);
+    let lessons = Query { kinds: vec![Kind::Lesson], session: None, ..query };
+    assert!(store.search(&on("side"), &lessons).await.unwrap().results.is_empty());
+}
+
+#[tokio::test]
+async fn a_search_reads_the_current_revision_and_marks_what_needs_care() {
+    let (options, store) = database().await;
+    let due = Draft { review_at: "2020-01-01T00:00:00Z".parse().ok(), ..draft("Use the lantern") };
+    let saved = store.save(&nowhere(), &Scope::Global, &due).await.unwrap();
+    let revised = retitle(&store, saved.id, saved.revision, "Use the candle").await.unwrap();
+    let place = remote("host/acme/api");
+    assert!(titles(&store, &place, "lantern").await.is_empty());
+    let found = search(&store, &place, "candle").await;
+    let [hit] = found.results.as_slice() else { panic!("{found:?}") };
+    assert_eq!((hit.id, hit.revision, hit.review_due, hit.conflict), (saved.id, revised.revision, true, false));
+
+    let mut connection = sql(&options).await;
+    sqlx::query("INSERT INTO memory_head VALUES ($1, $2)")
+        .bind(saved.id)
+        .bind(saved.revision)
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let found = search(&store, &place, "candle").await;
+    assert!(found.results.iter().any(|hit| hit.revision == revised.revision && hit.conflict));
+}
+
+#[tokio::test]
+async fn a_search_without_meanings_says_so_and_a_reindex_brings_them() {
+    let (_, store) = database().await;
+    let saved = store.save(&nowhere(), &Scope::Global, &draft("Start")).await.unwrap();
+    let place = remote("host/acme/api");
+    assert!(search(&store, &place, "start").await.degraded.unwrap().contains("no model"));
+    assert_eq!(store.reindex().await.unwrap_err().code(), "model_unavailable");
+
+    let store = store.with_model(Ok(Model::new(Letters)));
+    let partial = search(&store, &place, "start").await;
+    assert_eq!(partial.results.len(), 1);
+    assert!(partial.degraded.unwrap().contains("lams reindex"));
+    assert_eq!(store.reindex().await.unwrap(), 1);
+    assert_eq!(store.reindex().await.unwrap(), 0);
+    assert_eq!(search(&store, &place, "start").await.degraded, None);
+
+    // With the model at hand a new text gets its meaning at once.
+    retitle(&store, saved.id, saved.revision, "Restart").await.unwrap();
+    assert_eq!(search(&store, &place, "start").await.degraded, None);
 }
 
 /// A plan that pgrust refuses, or a plan that changes the answer.
@@ -157,7 +270,7 @@ async fn every_statement_runs_under_every_plan() {
             let applied: String =
                 sqlx::query_scalar("SHOW plan_cache_mode").fetch_one(&mut sql(&planned).await).await.unwrap();
             assert_eq!(applied, mode);
-            whole_life(&Store::open(planned).await.unwrap()).await;
+            whole_life(&Store::open(planned).await.unwrap().with_model(Ok(Model::new(Letters)))).await;
         }
     }
 }
@@ -213,8 +326,8 @@ async fn two_current_revisions_are_shown_as_a_conflict_and_block_a_blind_change(
     let apart = Uuid::now_v7();
     let mut connection = sql(&options).await;
     sqlx::query(
-        "INSERT INTO revision (id, memory_id, type, title, content, pinned, source, author) \
-         VALUES ($1, $2, 'decision', 'There', 'x', false, '{}', 'peer')",
+        "INSERT INTO revision (id, memory_id, type, title, content, pinned, source, author, words, stems) \
+         VALUES ($1, $2, 'decision', 'There', 'x', false, '{}', 'peer', 'there x', '')",
     )
     .bind(apart)
     .bind(saved.id)
@@ -579,8 +692,12 @@ async fn the_command_line_answers_in_one_envelope() {
     let url = std::env::var("LAMS_TEST_DATABASE_URL").unwrap();
     let url = format!("{}/{}", url.rsplit_once('/').unwrap().0, options.get_database().unwrap());
     let run = |url: &str, args: &[&str]| {
-        let output =
-            Command::new(env!("CARGO_BIN_EXE_lams")).env("LAMS_DATABASE_URL", url).args(args).output().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_lams"))
+            .env("LAMS_DATABASE_URL", url)
+            .env("LAMS_MODEL_DIR", "/nowhere")
+            .args(args)
+            .output()
+            .unwrap();
         let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(output.status.success(), answer["ok"] == true, "{answer}");
         answer
@@ -593,10 +710,15 @@ async fn the_command_line_answers_in_one_envelope() {
     let token = format!("ghp_{}", "a1B2".repeat(9));
     assert!(!run(&url, &["save", &token]).to_string().contains(&token));
     run(&url, &["init"]);
-    let saved = run(&url, &["save", "--scope", "global", "--type", "lesson", "--title", "T", "--content", "C"]);
+    let saved = run(&url, &["save", "--scope", "global", "--type", "lesson", "--title", "Lantern", "--content", "C"]);
     let id = saved["data"]["id"].as_str().unwrap();
     let revision = saved["data"]["revision"].as_str().unwrap();
     assert_eq!(run(&url, &["get", id])["data"]["current"][0]["type"], "lesson");
+    let elsewhere = tempfile::tempdir().unwrap();
+    repository(elsewhere.path(), Some("git@github.com:acme/api.git"));
+    let found = run(&url, &["-C", elsewhere.path().to_str().unwrap(), "search", "lantern"]);
+    assert_eq!(found["data"]["results"][0]["id"], id);
+    assert!(found["data"]["degraded"].as_str().unwrap().contains("lams model install"));
     let stale = run(&url, &["forget", id, "--expected-revision", id]);
     assert_eq!(stale["error"]["current_revisions"][0], revision);
     run(&url, &["forget", id, "--expected-revision", revision]);

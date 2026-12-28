@@ -1,3 +1,6 @@
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
 CREATE TABLE project (
     id         uuid PRIMARY KEY,
     name       text NOT NULL,
@@ -47,8 +50,13 @@ CREATE TABLE revision (
     source     jsonb NOT NULL,
     author     text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
+    -- Made from the text above for the search: its plain words, and their stems with weights.
+    words      text NOT NULL,
+    stems      tsvector NOT NULL,
     UNIQUE (memory_id, id)
 );
+CREATE INDEX revision_stems ON revision USING gin (stems);
+CREATE INDEX revision_words ON revision USING gin (words gin_trgm_ops);
 
 -- No reference on parent_id: a synchronized revision may arrive before its parent.
 CREATE TABLE revision_parent (
@@ -63,4 +71,12 @@ CREATE TABLE memory_head (
     revision_id uuid NOT NULL,
     PRIMARY KEY (memory_id, revision_id),
     FOREIGN KEY (memory_id, revision_id) REFERENCES revision (memory_id, id) ON DELETE CASCADE
+);
+
+-- What a revision means, to one model. Made from its text and can be made again.
+CREATE TABLE embedding (
+    revision_id uuid NOT NULL REFERENCES revision (id) ON DELETE CASCADE,
+    model       text NOT NULL,
+    meaning     vector(384) NOT NULL,
+    PRIMARY KEY (revision_id, model)
 );

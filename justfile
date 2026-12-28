@@ -5,6 +5,10 @@ check:
     cargo nextest run --lib --locked
     shellcheck scripts/*.sh probes/pgrust/*.sh
 
+# How well the search finds, by words and by meaning. Needs `lams model install`.
+eval:
+    scripts/test.sh --locked --release --no-capture --run-ignored all --test search
+
 # Every test, against a throwaway pgrust.
 test *args:
     scripts/test.sh --locked {{ args }}

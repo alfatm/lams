@@ -60,6 +60,8 @@ pub enum Error {
     ProjectBound { key: String, project: Uuid },
     #[error("the database is unavailable: {0}")]
     DatabaseUnavailable(String),
+    #[error("the model of meanings is unavailable: {0}")]
+    ModelUnavailable(String),
     #[error("this is not pgrust: {0}")]
     WrongServer(String),
     #[error(
@@ -124,6 +126,7 @@ impl Error {
             Self::ProjectNotFound(_) => "project_not_found",
             Self::ProjectBound { .. } => "project_bound",
             Self::DatabaseUnavailable(_) => "database_unavailable",
+            Self::ModelUnavailable(_) => "model_unavailable",
             Self::WrongServer(_) => "wrong_server",
             Self::NotInitialized => "not_initialized",
             Self::NotEmpty => "not_empty",

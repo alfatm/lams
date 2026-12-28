@@ -2,8 +2,8 @@
 
 Local-first Agent Memory Server: what coding agents learn about a project, kept on your own machine.
 
-Work in progress. Today it is a command line that saves, reads, revises and forgets memories. There is no search, no MCP
-server, no access control and no synchronization yet. **Do not store secrets in it**: the filter knows common shapes only.
+Work in progress. Today it is a command line that saves, finds, revises and forgets memories. There is no MCP server,
+no access control and no synchronization yet. **Do not store secrets in it**: the filter knows common shapes only.
 
 ## Install
 
@@ -16,7 +16,12 @@ docker compose up -d --wait
 cargo install --path . --locked
 export LAMS_DATABASE_URL="postgres://lams:<password>@127.0.0.1:5442/lams"
 lams init                       # once, on a new database
+lams model install              # optional, about 130 MB: finds by meaning, not only by words
 ```
+
+The model ([bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5), MIT) runs on the CPU and sends nothing
+anywhere. Its files are pinned by checksum. On a host without network copy `model.onnx` and `tokenizer.json` there and run
+`lams model install --from <directory>`. Memories saved before get their meanings from `lams reindex`.
 
 If `lams` ever answers `not_initialized` on a machine that had memories, do not run `init`: the database is running on
 another data volume.
@@ -25,6 +30,7 @@ another data volume.
 
 ```sh
 lams save --type decision --title "Tokens live in the keyring" --content "Files leaked twice through backups"
+lams search "where do we keep tokens"
 lams get <id>
 lams revise <id> --expected-revision <revision> --content -    # reads the text from the standard input
 lams forget <id> --expected-revision <revision>
@@ -45,6 +51,19 @@ exit code is 1 on an error. Only `--help` and `--version` print plain text.
 
 `forget` removes the text from the database's answers at once. Its bytes can stay in the data files until pgrust reuses
 the space, and in the write-ahead log and in backups made earlier.
+
+### Search
+
+`lams search` takes a question, words or an identifier in any spelling: `refreshToken` finds `refresh_token`. It looks at
+global memories, at those of the project and of the branch that is checked out, and with `--session` at those of a
+session. The answer has short snippets; `lams get` shows the whole text.
+
+| In the answer | Means |
+|---|---|
+| `weak` | the words of the query hardly occur: judge whether the results are about it at all |
+| `degraded` | why something may be missing, and what to run |
+| `conflict` | the memory has another current revision that says something else |
+| `review_due` | its author wanted it checked by now |
 
 ### Projects
 
@@ -70,7 +89,8 @@ elsewhere later.
 
 ## Development
 
-`just check` before every commit, `just test` for the tests against a throwaway pgrust.
+`just check` before every commit, `just test` for the tests against a throwaway pgrust, `just eval` for the quality of the
+search.
 [docs/decisions.md](docs/decisions.md) has the reasons behind the design.
 
 ## License

@@ -1,0 +1,960 @@
+[
+  {
+    "query": "someone asks us to forget everything we know about him",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m145": 2
+    }
+  },
+  {
+    "query": "worker logged off and the client's autograph is gone",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m053": 2
+    }
+  },
+  {
+    "query": "prepared statement \"sqlx_s_4\" does not exist",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m057": 2
+    }
+  },
+  {
+    "query": "I saved it but the screen still displays the previous value",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m070": 2
+    }
+  },
+  {
+    "query": "positions no longer update after I open the lid of my notebook",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m082": 2,
+      "m130": 1
+    }
+  },
+  {
+    "query": "route_solver_budget_ms",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m138": 2
+    }
+  },
+  {
+    "query": "can I just make the pipeline run the failing spec again until it is green",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m016": 2,
+      "m089": 1
+    }
+  },
+  {
+    "query": "safeHorizon",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m047": 2,
+      "m055": 1
+    }
+  },
+  {
+    "query": "runner disk space",
+    "kind": "keywords",
+    "split": "tune",
+    "relevant": {
+      "m094": 2
+    }
+  },
+  {
+    "query": "os error 28",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m094": 2
+    }
+  },
+  {
+    "query": "restore deleted job",
+    "kind": "keywords",
+    "split": "tune",
+    "relevant": {
+      "m144": 2
+    }
+  },
+  {
+    "query": "invoice exchange rate",
+    "kind": "keywords",
+    "split": "tune",
+    "relevant": {
+      "m077": 2
+    }
+  },
+  {
+    "query": "crewBoard",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m130": 2
+    }
+  },
+  {
+    "query": "dialog keyboard focus",
+    "kind": "keywords",
+    "split": "tune",
+    "relevant": {
+      "m093": 2
+    }
+  },
+  {
+    "query": "rust-toolchain.toml",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m105": 2
+    }
+  },
+  {
+    "query": "flaky playwright",
+    "kind": "keywords",
+    "split": "tune",
+    "relevant": {
+      "m089": 2,
+      "m016": 1
+    }
+  },
+  {
+    "query": "one abuser blocks sign in for everybody",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m133": 2
+    }
+  },
+  {
+    "query": "photo upload limit",
+    "kind": "keywords",
+    "split": "tune",
+    "relevant": {
+      "m119": 2,
+      "m018": 1,
+      "m045": 1
+    }
+  },
+  {
+    "query": "text message cost",
+    "kind": "keywords",
+    "split": "test",
+    "relevant": {
+      "m148": 2
+    }
+  },
+  {
+    "query": "how do we make sure one company can never see another one's records",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m059": 2,
+      "m060": 1,
+      "m033": 1
+    }
+  },
+  {
+    "query": "redis key naming",
+    "kind": "keywords",
+    "split": "test",
+    "relevant": {
+      "m033": 2,
+      "m028": 1
+    }
+  },
+  {
+    "query": "acceptInvite",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m010": 2
+    }
+  },
+  {
+    "query": "dst cron",
+    "kind": "keywords",
+    "split": "test",
+    "relevant": {
+      "m041": 2,
+      "m037": 1
+    }
+  },
+  {
+    "query": "the recording of the broken call is never there when I want to investigate",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m121": 2
+    }
+  },
+  {
+    "query": "load test tenants",
+    "kind": "keywords",
+    "split": "test",
+    "relevant": {
+      "m150": 2
+    }
+  },
+  {
+    "query": "service to service auth",
+    "kind": "keywords",
+    "split": "test",
+    "relevant": {
+      "m005": 2,
+      "m141": 1
+    }
+  },
+  {
+    "query": "how long can someone still get in after we disable their account",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m002": 2,
+      "m141": 1
+    }
+  },
+  {
+    "query": "took away someone's admin privileges but they can still open the settings page",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m029": 2,
+      "m002": 1
+    }
+  },
+  {
+    "query": "feild conflict merge ofline",
+    "kind": "typo",
+    "split": "tune",
+    "relevant": {
+      "m043": 2
+    }
+  },
+  {
+    "query": "timezome storage",
+    "kind": "typo",
+    "split": "tune",
+    "relevant": {
+      "m036": 2,
+      "m040": 1
+    }
+  },
+  {
+    "query": "appointments every Monday are suddenly 60 minutes late since spring",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m037": 2,
+      "m039": 1
+    }
+  },
+  {
+    "query": "idempotancy key charge",
+    "kind": "typo",
+    "split": "tune",
+    "relevant": {
+      "m012": 2,
+      "m011": 1
+    }
+  },
+  {
+    "query": "tumbstone retention",
+    "kind": "typo",
+    "split": "tune",
+    "relevant": {
+      "m044": 2,
+      "m055": 1
+    }
+  },
+  {
+    "query": "ERR_CURSOR_STALE",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m009": 2
+    }
+  },
+  {
+    "query": "safe way to get rid of a database field nobody needs any more",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m021": 2,
+      "m109": 1
+    }
+  },
+  {
+    "query": "cannary traffic precent",
+    "kind": "typo",
+    "split": "tune",
+    "relevant": {
+      "m113": 2
+    }
+  },
+  {
+    "query": "geocodng cache",
+    "kind": "typo",
+    "split": "test",
+    "relevant": {
+      "m035": 2
+    }
+  },
+  {
+    "query": "browser eats gigabytes by the end of the day",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m080": 2,
+      "m143": 1
+    }
+  },
+  {
+    "query": "argn2 blocking",
+    "kind": "typo",
+    "split": "test",
+    "relevant": {
+      "m128": 2
+    }
+  },
+  {
+    "query": "clients get bad gateway every time we ship",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m108": 2
+    }
+  },
+  {
+    "query": "certifcate expird alert",
+    "kind": "typo",
+    "split": "test",
+    "relevant": {
+      "m117": 2
+    }
+  },
+  {
+    "query": "requests wait for a free database handle while a remote service is slow",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m056": 2
+    }
+  },
+  {
+    "query": "concurent index migration",
+    "kind": "typo",
+    "split": "test",
+    "relevant": {
+      "m019": 2
+    }
+  },
+  {
+    "query": "sync visits with Outlook calendar",
+    "kind": "none",
+    "split": "tune",
+    "relevant": {}
+  },
+  {
+    "query": "reverted to yesterday's build and now everything errors on a missing column",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m109": 2,
+      "m021": 1
+    }
+  },
+  {
+    "query": "planned trip leads the driver across the sea",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m139": 2
+    }
+  },
+  {
+    "query": "how is overtime of technicians calculated",
+    "kind": "none",
+    "split": "tune",
+    "relevant": {}
+  },
+  {
+    "query": "graphql resolver depth limit",
+    "kind": "none",
+    "split": "tune",
+    "relevant": {}
+  },
+  {
+    "query": "SyncWorker.kt",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m050": 2
+    }
+  },
+  {
+    "query": "rollout got killed because a colleague landed something in the meantime",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m099": 2
+    }
+  },
+  {
+    "query": "how do we handle partial payments on one invoice",
+    "kind": "none",
+    "split": "tune",
+    "relevant": {}
+  },
+  {
+    "query": "crew payroll export",
+    "kind": "none",
+    "split": "tune",
+    "relevant": {}
+  },
+  {
+    "query": "client spotted a mistake on a bill we already sent, how do I fix it",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m076": 2
+    }
+  },
+  {
+    "query": "if somebody leaves his handset in a taxi, can a thief read client details",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m054": 2
+    }
+  },
+  {
+    "query": "tablet landscape layout broken",
+    "kind": "none",
+    "split": "test",
+    "relevant": {}
+  },
+  {
+    "query": "which Kubernetes version does the cluster run",
+    "kind": "none",
+    "split": "test",
+    "relevant": {}
+  },
+  {
+    "query": "autoscaling open connections",
+    "kind": "keywords",
+    "split": "tune",
+    "relevant": {
+      "m115": 2
+    }
+  },
+  {
+    "query": "with_tx_retry",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m015": 2
+    }
+  },
+  {
+    "query": "create a read-only database user for an analyst",
+    "kind": "none",
+    "split": "test",
+    "relevant": {}
+  },
+  {
+    "query": "who approves refunds above a limit",
+    "kind": "none",
+    "split": "test",
+    "relevant": {}
+  },
+  {
+    "query": "ImmatureSignature",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m004": 2
+    }
+  },
+  {
+    "query": "marker_pool",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m080": 2,
+      "m143": 1
+    }
+  },
+  {
+    "query": "read receipts in crew chat",
+    "kind": "none",
+    "split": "test",
+    "relevant": {}
+  },
+  {
+    "query": "tariff_cache.rs",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m030": 2
+    }
+  },
+  {
+    "query": "password reset mail never arrives",
+    "kind": "none",
+    "split": "tune",
+    "relevant": {}
+  },
+  {
+    "query": "vat rounding",
+    "kind": "keywords",
+    "split": "tune",
+    "relevant": {
+      "m072": 2
+    }
+  },
+  {
+    "query": "40P01",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m064": 2,
+      "m015": 1
+    }
+  },
+  {
+    "query": "may I ship something to live just before the weekend",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m112": 2
+    }
+  },
+  {
+    "query": "barcode scanner on tablets",
+    "kind": "none",
+    "split": "test",
+    "relevant": {}
+  },
+  {
+    "query": "--override-freeze",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m112": 2
+    }
+  },
+  {
+    "query": "VersionMismatch(20251104120000)",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m022": 2
+    }
+  },
+  {
+    "query": "with_graceful_shutdwon",
+    "kind": "typo",
+    "split": "tune",
+    "relevant": {
+      "m108": 2
+    }
+  },
+  {
+    "query": "scheduled task executed a second time when winter time began",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m041": 2,
+      "m037": 1
+    }
+  },
+  {
+    "query": "download map tiles for offline use",
+    "kind": "none",
+    "split": "tune",
+    "relevant": {}
+  },
+  {
+    "query": "mobile user never got some of the updates although the download succeeded",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m047": 2,
+      "m046": 1,
+      "m055": 1
+    }
+  },
+  {
+    "query": "SAML single sign-on for enterprise tenants",
+    "kind": "none",
+    "split": "test",
+    "relevant": {}
+  },
+  {
+    "query": "BR-CO-15",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m072": 2
+    }
+  },
+  {
+    "query": "pgbuncer prepared statment",
+    "kind": "typo",
+    "split": "tune",
+    "relevant": {
+      "m057": 2
+    }
+  },
+  {
+    "query": "what happens to messages the queue never manages to deliver",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m013": 2
+    }
+  },
+  {
+    "query": "feature flags",
+    "kind": "keywords",
+    "split": "tune",
+    "relevant": {
+      "m092": 2
+    }
+  },
+  {
+    "query": "limits.rs",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m132": 2,
+      "m133": 2
+    }
+  },
+  {
+    "query": "proratoin february",
+    "kind": "typo",
+    "split": "tune",
+    "relevant": {
+      "m074": 2
+    }
+  },
+  {
+    "query": "storybook visual regression screenshots",
+    "kind": "none",
+    "split": "tune",
+    "relevant": {}
+  },
+  {
+    "query": "bundle size budget",
+    "kind": "keywords",
+    "split": "test",
+    "relevant": {
+      "m087": 2,
+      "m143": 1
+    }
+  },
+  {
+    "query": "REFRESH_REUSE_GRACE_SECS",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m003": 2
+    }
+  },
+  {
+    "query": "I select 5 March in the form and the record says 4 March",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m038": 2,
+      "m042": 1
+    }
+  },
+  {
+    "query": "log levels 4xx",
+    "kind": "keywords",
+    "split": "test",
+    "relevant": {
+      "m125": 2
+    }
+  },
+  {
+    "query": "process runs out of RAM on the 31st when producing all the bills",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m110": 2
+    }
+  },
+  {
+    "query": "things I removed reappear when a colleague returns from holiday and opens his tablet",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m044": 2
+    }
+  },
+  {
+    "query": "outboxMaxAttempts",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m013": 2
+    }
+  },
+  {
+    "query": "people complain about being woken up by our texts",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m147": 2
+    }
+  },
+  {
+    "query": "history of who did what is huge, how do we get rid of entries from years ago",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m061": 2
+    }
+  },
+  {
+    "query": "Address already in use (os error 98)",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m101": 2
+    }
+  },
+  {
+    "query": "populate a new field for millions of existing records without hurting the standby",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m025": 2
+    }
+  },
+  {
+    "query": "nothing gets uploaded while the iPhone is in the pocket",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m049": 2,
+      "m050": 1
+    }
+  },
+  {
+    "query": "webhook signature",
+    "kind": "keywords",
+    "split": "test",
+    "relevant": {
+      "m073": 2
+    }
+  },
+  {
+    "query": "sqlx ofline prepare",
+    "kind": "typo",
+    "split": "test",
+    "relevant": {
+      "m069": 2
+    }
+  },
+  {
+    "query": "why did a client pay two times for one bill",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m012": 2
+    }
+  },
+  {
+    "query": "when can we drop old builds that people still have installed",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m051": 2,
+      "m136": 1
+    }
+  },
+  {
+    "query": "kafka consumer lag",
+    "kind": "none",
+    "split": "test",
+    "relevant": {}
+  },
+  {
+    "query": "terraform state lock stuck",
+    "kind": "none",
+    "split": "tune",
+    "relevant": {}
+  },
+  {
+    "query": "two people modified the same appointment while one of them had no signal",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m043": 2
+    }
+  },
+  {
+    "query": "discount coupon codes",
+    "kind": "none",
+    "split": "tune",
+    "relevant": {}
+  },
+  {
+    "query": "containers keep bouncing whenever Postgres is sluggish",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m114": 2,
+      "m142": 1
+    }
+  },
+  {
+    "query": "vehicle fuel consumption report",
+    "kind": "none",
+    "split": "test",
+    "relevant": {}
+  },
+  {
+    "query": "migraton lock_timout",
+    "kind": "typo",
+    "split": "test",
+    "relevant": {
+      "m020": 2,
+      "m142": 1
+    }
+  },
+  {
+    "query": "refreshSession.ts",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m001": 2
+    }
+  },
+  {
+    "query": "people get kicked out of the web app when they have it open twice",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m001": 2
+    }
+  },
+  {
+    "query": "background loop stopped working hours ago and nobody noticed",
+    "kind": "paraphrase",
+    "split": "tune",
+    "relevant": {
+      "m124": 2
+    }
+  },
+  {
+    "query": "everything hung while we were changing the schema in production",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m020": 2,
+      "m142": 2,
+      "m024": 1
+    }
+  },
+  {
+    "query": "small hiccup snowballed because everything kept trying again",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m014": 2,
+      "m142": 1
+    }
+  },
+  {
+    "query": "SYNC_PAYLOAD_TOO_LARGE",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m045": 2
+    }
+  },
+  {
+    "query": "HAUL_DB_MAX_CONNECTIONS",
+    "kind": "identifier",
+    "split": "test",
+    "relevant": {
+      "m111": 2
+    }
+  },
+  {
+    "query": "mobile token refresh",
+    "kind": "keywords",
+    "split": "tune",
+    "relevant": {
+      "m003": 2,
+      "m002": 1,
+      "m001": 1,
+      "m141": 1
+    }
+  },
+  {
+    "query": "ChunkLoadEror",
+    "kind": "typo",
+    "split": "test",
+    "relevant": {
+      "m031": 2
+    }
+  },
+  {
+    "query": "staging data reset",
+    "kind": "keywords",
+    "split": "test",
+    "relevant": {
+      "m116": 2
+    }
+  },
+  {
+    "query": "invoice email bounced",
+    "kind": "none",
+    "split": "test",
+    "relevant": {}
+  },
+  {
+    "query": "why can't we just use a serial column for bill numbering",
+    "kind": "paraphrase",
+    "split": "test",
+    "relevant": {
+      "m071": 2
+    }
+  },
+  {
+    "query": "trustedProxyCidrs",
+    "kind": "identifier",
+    "split": "tune",
+    "relevant": {
+      "m133": 2
+    }
+  },
+  {
+    "query": "csv excel encoding",
+    "kind": "keywords",
+    "split": "test",
+    "relevant": {
+      "m149": 2
+    }
+  }
+]

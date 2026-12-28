@@ -13,8 +13,11 @@ use sqlx::{Connection, PgConnection, PgTransaction};
 use uuid::Uuid;
 
 use crate::memory::{Changes, Draft, Memory, Revision, Saved, Scope, Source};
+use crate::model::Model;
 use crate::project::{self, Place, Project};
-use crate::{Error, Result, gate};
+use crate::{Error, Result, gate, words};
+
+pub mod search;
 
 /// For a server that accepts the connection and then stays silent.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,6 +27,8 @@ static MIGRATOR: Migrator = sqlx::migrate!();
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: PgPool,
+    /// Without it, why: saving and the search by words work all the same.
+    model: std::result::Result<Model, String>,
 }
 
 /// The project a directory is bound to by hand.
@@ -46,7 +51,18 @@ impl Store {
             Schema::Behind => return Err(Error::SchemaOutdated),
         }
         connection.close().await?;
-        Ok(Self { pool: PgPoolOptions::new().max_connections(8).connect_lazy_with(options) })
+        let pool = PgPoolOptions::new().max_connections(8).connect_lazy_with(options);
+        Ok(Self { pool, model: Err("no model was loaded".into()) })
+    }
+
+    pub fn with_model(self, model: std::result::Result<Model, String>) -> Self {
+        Self { model, ..self }
+    }
+
+    /// `None` when the model cannot tell: the memory is saved without it, and `reindex` catches up.
+    async fn meaning(&self, draft: &Draft) -> Option<Vec<f32>> {
+        let model = self.model.as_ref().ok()?;
+        model.embed_memory(&draft.title, &draft.content).await.ok()
     }
 
     /// Creates the schema in a new, empty database.
@@ -141,6 +157,7 @@ impl Store {
     pub async fn save(&self, place: &Place, scope: &Scope, draft: &Draft) -> Result<Saved> {
         gate::check_scope(scope)?;
         gate::check(draft)?;
+        let meaning = self.meaning(draft).await;
         let saved = Saved { id: Uuid::now_v7(), revision: Uuid::now_v7() };
         let mut tx = self.pool.begin().await?;
         // In this transaction, so that the project cannot be bound elsewhere before the memory is in it.
@@ -156,7 +173,7 @@ impl Store {
             .bind(scope_key)
             .execute(&mut *tx)
             .await?;
-        insert_revision(&mut tx, saved, draft).await?;
+        insert_revision(&mut tx, saved, draft, meaning).await?;
         tx.commit().await?;
         Ok(saved)
     }
@@ -215,13 +232,14 @@ impl Store {
             return Err(Error::invalid("changes", "they leave the memory as it is"));
         }
         gate::check(&draft)?;
+        let meaning = self.meaning(&draft).await;
         let saved = Saved { id, revision: Uuid::now_v7() };
         sqlx::query("DELETE FROM memory_head WHERE memory_id = $1 AND revision_id = $2")
             .bind(id)
             .bind(expected)
             .execute(&mut *tx)
             .await?;
-        insert_revision(&mut tx, saved, &draft).await?;
+        insert_revision(&mut tx, saved, &draft, meaning).await?;
         sqlx::query("INSERT INTO revision_parent (revision_id, parent_id) VALUES ($1, $2)")
             .bind(saved.revision)
             .bind(expected)
@@ -267,10 +285,21 @@ async fn expect_current(tx: &mut PgTransaction<'_>, id: Uuid, expected: Uuid) ->
     Ok(())
 }
 
-async fn insert_revision(tx: &mut PgTransaction<'_>, saved: Saved, draft: &Draft) -> Result<()> {
+async fn insert_revision(
+    tx: &mut PgTransaction<'_>,
+    saved: Saved,
+    draft: &Draft,
+    meaning: Option<Vec<f32>>,
+) -> Result<()> {
+    let title = words::plain(&draft.title);
+    let about = [&draft.topic_key, &draft.source.file, &draft.source.symbol];
+    let about = words::plain(&about.into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join(" "));
+    let content = words::plain(&draft.content);
     sqlx::query(
         "INSERT INTO revision (id, memory_id, type, title, content, topic_key, pinned, review_at, expires_at, \
-         source, author) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+         source, author, words, stems) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
+         concat_ws(' ', $12::text, $13::text, $14::text), setweight(to_tsvector('english', $12), 'A') \
+         || setweight(to_tsvector('english', $13), 'B') || setweight(to_tsvector('english', $14), 'C'))",
     )
     .bind(saved.revision)
     .bind(saved.id)
@@ -283,8 +312,14 @@ async fn insert_revision(tx: &mut PgTransaction<'_>, saved: Saved, draft: &Draft
     .bind(draft.expires_at)
     .bind(Json(&draft.source))
     .bind(&draft.author)
+    .bind(title)
+    .bind(about)
+    .bind(content)
     .execute(&mut **tx)
     .await?;
+    if let Some(meaning) = meaning {
+        search::insert_meaning(tx, saved.revision, meaning).await?;
+    }
     sqlx::query("INSERT INTO memory_head (memory_id, revision_id) VALUES ($1, $2)")
         .bind(saved.id)
         .bind(saved.revision)

@@ -1,0 +1,1352 @@
+[
+  {
+    "key": "m001",
+    "type": "bugfix",
+    "title": "Two open tabs log each other out when both refresh the session",
+    "content": "Both tabs saw the access token expire and posted the same refresh token to /v1/auth/refresh. The second call got 401 `refresh_token_reused` and the reuse detector revoked the whole session family. Refresh now runs inside `navigator.locks.request('haul-refresh')`, and the loser reads the new pair from the BroadcastChannel.",
+    "topic_key": "auth/refresh-race",
+    "file": "web-console/src/auth/refreshSession.ts",
+    "symbol": "refreshSession"
+  },
+  {
+    "key": "m002",
+    "type": "decision",
+    "title": "Access tokens live 15 minutes, refresh tokens 30 days and rotate on every use",
+    "content": "We picked short JWT access tokens so that a revoked user loses access quickly without a lookup on each request. Refresh tokens are opaque, stored hashed in `auth_sessions`, and replaced on each use. Rejected: server-side sessions for everything, because sync-gateway would have to query dispatch-api on each socket frame.",
+    "topic_key": "auth/token-lifetimes",
+    "file": "crates/dispatch-api/src/auth/issue.rs",
+    "symbol": "ACCESS_TOKEN_TTL"
+  },
+  {
+    "key": "m003",
+    "type": "constraint",
+    "title": "Mobile needs a grace window on refresh token reuse",
+    "content": "A phone that loses signal after the server rotated the token never receives the new one and retries with the old one. `REFRESH_REUSE_GRACE_SECS` (60) lets the previous token be exchanged once more within that window. Do not set it to 0: field crews in basements were signed out several times a day.",
+    "topic_key": "auth/refresh-grace",
+    "file": "crates/dispatch-api/src/auth/rotate.rs",
+    "symbol": "REFRESH_REUSE_GRACE_SECS"
+  },
+  {
+    "key": "m004",
+    "type": "discovery",
+    "title": "JWT rejected with ImmatureSignature on tablets whose clock runs ahead of the server",
+    "content": "The rugged tablets drift by up to 25 seconds and sign device assertions with an `nbf` that is still in the future for us. jsonwebtoken answers `ImmatureSignature` and the API returns 401. `Validation.leeway` is now 30 seconds; anything larger should be treated as a wrongly set clock and shown to the user.",
+    "topic_key": "auth/clock-skew",
+    "file": "crates/auth-core/src/verify.rs",
+    "symbol": "verify_device_assertion"
+  },
+  {
+    "key": "m005",
+    "type": "decision",
+    "title": "Services authenticate to each other with projected Kubernetes service account tokens",
+    "content": "billing-worker and sync-gateway call dispatch-api with an audience-bound service account token, checked against the cluster JWKS. This replaced a shared static key that nobody dared to rotate. Local development uses `--insecure-internal-auth`, which refuses to start when `HAUL__ENV=production`.",
+    "topic_key": "auth/service-to-service",
+    "file": "crates/auth-core/src/internal.rs",
+    "symbol": "InternalCaller"
+  },
+  {
+    "key": "m006",
+    "type": "bugfix",
+    "title": "Push notifications silently stopped for reinstalled apps",
+    "content": "After a reinstall FCM issues a new registration token, but we kept sending to the old row in `device_push_tokens` and ignored the `UNREGISTERED` answer. The sender now deletes the row on `UNREGISTERED`, and the app re-registers on every cold start.",
+    "topic_key": "push/stale-device-tokens",
+    "file": "crates/notifier/src/fcm.rs",
+    "symbol": "send_push"
+  },
+  {
+    "key": "m007",
+    "type": "convention",
+    "title": "Cookie-authenticated writes must carry the X-Haul-Csrf header",
+    "content": "The web console uses a SameSite=Lax cookie, so every POST, PUT, PATCH and DELETE sends the double-submit value from `haul_csrf` in `X-Haul-Csrf`. The fetch wrapper adds it; calling `fetch` directly gives 403 `csrf_mismatch`. Bearer-authenticated mobile calls skip the check.",
+    "topic_key": "auth/csrf",
+    "file": "web-console/src/api/httpClient.ts",
+    "symbol": "httpClient"
+  },
+  {
+    "key": "m008",
+    "type": "lesson",
+    "title": "Authorization headers ended up in trace storage",
+    "content": "A debugging span recorded all request headers and shipped bearer tokens to the tracing backend for nine days. We had to revoke every session. Headers are now recorded only through `RedactedHeaders`, which is an allow-list, not a deny-list.",
+    "topic_key": "observability/header-redaction",
+    "file": "crates/telemetry/src/redact.rs",
+    "symbol": "RedactedHeaders"
+  },
+  {
+    "key": "m009",
+    "type": "bugfix",
+    "title": "Page cursors broke when the user changed the sort order",
+    "content": "The opaque cursor encoded only the last id, so reusing it under another sort skipped or repeated rows. The cursor now carries the sort key and a hash of the filters, and a mismatch answers 400 `ERR_CURSOR_STALE`; the client drops the cursor and starts from page one.",
+    "topic_key": "api/pagination-cursor",
+    "file": "crates/dispatch-api/src/paging.rs",
+    "symbol": "PageCursor"
+  },
+  {
+    "key": "m010",
+    "type": "decision",
+    "title": "Invitation links are single use, valid for 72 hours and stored only as a hash",
+    "content": "`crew_invites.token_hash` holds a SHA-256 of the link's random part, so a database dump cannot be used to join a tenant. Accepting an invite sets `used_at` in the same transaction as the membership insert. Resending creates a new row and expires the earlier one.",
+    "topic_key": "auth/invites",
+    "file": "crates/dispatch-api/src/invites.rs",
+    "symbol": "accept_invite"
+  },
+  {
+    "key": "m011",
+    "type": "convention",
+    "title": "Outgoing HTTP calls retry only idempotent requests",
+    "content": "Use `retry_idempotent` from haul-http: three attempts, exponential backoff from 200 ms with full jitter, and only for GET, PUT, DELETE or a request with an Idempotency-Key. A plain POST is never repeated. Connect errors, 429, 502, 503 and 504 count as retryable; `Retry-After` wins over our own delay.",
+    "topic_key": "http/retry-policy",
+    "file": "crates/haul-http/src/retry.rs",
+    "symbol": "retry_idempotent"
+  },
+  {
+    "key": "m012",
+    "type": "bugfix",
+    "title": "Customers charged twice when the payment call timed out",
+    "content": "billing-worker repeated POST /charges after a 10 s timeout although Paylune had already captured the first one. We now send `Idempotency-Key: inv-{invoice_id}-{attempt_group}`, where the group changes only when a human presses Retry payment. Duplicates older than 24 hours are not covered by Paylune, so the worker also checks the charge list first.",
+    "topic_key": "billing/double-charge",
+    "file": "crates/billing-worker/src/charge.rs",
+    "symbol": "capture_invoice"
+  },
+  {
+    "key": "m013",
+    "type": "decision",
+    "title": "Outbox events are redelivered with growing delays and parked after 12 attempts",
+    "content": "The relay retries at 5 s, 30 s, 2 min and then every 10 min. After `OUTBOX_MAX_ATTEMPTS` (12) the row moves to `outbox_dead` and pages nobody; a daily report lists it. Replay with `haulctl outbox replay --id`. Rejected: infinite redelivery, because one poisoned event blocked the partition for its tenant.",
+    "topic_key": "outbox/redelivery",
+    "file": "crates/outbox/src/relay.rs",
+    "symbol": "OUTBOX_MAX_ATTEMPTS"
+  },
+  {
+    "key": "m014",
+    "type": "lesson",
+    "title": "Retries from every layer turned a short database blip into a 40 minute outage",
+    "content": "The browser, the API client and the repository layer each tried three times, so one click became 27 queries. Only the outermost layer may retry now, and haul-http has a retry budget of 10% of normal traffic. When the budget is spent calls fail at once with `RetryBudgetExhausted`.",
+    "topic_key": "http/retry-storm",
+    "file": "crates/haul-http/src/budget.rs",
+    "symbol": "RetryBudget"
+  },
+  {
+    "key": "m015",
+    "type": "convention",
+    "title": "Wrap SERIALIZABLE transactions in with_tx_retry",
+    "content": "Postgres may abort them with SQLSTATE 40001 at commit, which is normal and not a bug. `with_tx_retry` reruns the closure up to five times, so the closure must not send HTTP, publish events or touch anything outside the transaction. Code 40P01 (deadlock) is repeated too but logged as a warning.",
+    "topic_key": "db/serialization-retry",
+    "file": "crates/db/src/tx.rs",
+    "symbol": "with_tx_retry"
+  },
+  {
+    "key": "m016",
+    "type": "preference",
+    "title": "Do not hide flaky tests behind automatic reruns",
+    "content": "nextest `retries` stays at 0 in every profile. A test that fails now and then gets an issue and is either repaired or quarantined with `#[ignore = \"flaky: HB-123\"]` within a day. Two real races in the outbox were found only because the red build annoyed someone.",
+    "topic_key": "ci/no-test-retries",
+    "file": ".config/nextest.toml",
+    "symbol": null
+  },
+  {
+    "key": "m017",
+    "type": "bugfix",
+    "title": "Console repeated requests that had failed validation",
+    "content": "TanStack Query's default of three retries applied to 422 and 403 answers too, so forms hung for seven seconds before showing the error. `shouldRetryQuery` now returns false for every 4xx except 408 and 429.",
+    "topic_key": "web/query-retries",
+    "file": "web-console/src/api/queryClient.ts",
+    "symbol": "shouldRetryQuery"
+  },
+  {
+    "key": "m018",
+    "type": "discovery",
+    "title": "Job photo uploads can continue from the last chunk after a lost connection",
+    "content": "The object store gateway speaks the tus protocol, so the app can ask for `Upload-Offset` and carry on rather than start over. Chunks must be 5 MiB or more except the last. Unfinished uploads are removed after 48 hours, after which the app gets 410 and has to begin again.",
+    "topic_key": "mobile/resumable-upload",
+    "file": "mobile/src/uploads/tusUploader.ts",
+    "symbol": "resumeUpload"
+  },
+  {
+    "key": "m019",
+    "type": "constraint",
+    "title": "CREATE INDEX CONCURRENTLY cannot run in a normal sqlx migration",
+    "content": "sqlx wraps each file in a transaction and Postgres answers `CREATE INDEX CONCURRENTLY cannot run inside a transaction block`. Put `-- no-transaction` on the first line and keep that single statement in its own file. If it is interrupted, drop the INVALID index before trying again.",
+    "topic_key": "db/concurrent-index",
+    "file": "migrations/20260211093000_jobs_site_idx.sql",
+    "symbol": null
+  },
+  {
+    "key": "m020",
+    "type": "bugfix",
+    "title": "Adding a column to visits froze the whole API for four minutes",
+    "content": "ALTER TABLE waited behind a long report query, and every later query queued behind the ALTER. All migrations now begin with `SET lock_timeout = '3s'`, and the job tries again up to ten times. The reporting role also got `statement_timeout = 60s`.",
+    "topic_key": "db/migration-lock-timeout",
+    "file": "migrations/README.md",
+    "symbol": null
+  },
+  {
+    "key": "m021",
+    "type": "convention",
+    "title": "Schema changes go out in two releases: expand first, contract later",
+    "content": "Release N adds the new column and writes both; release N+1 stops reading the old one and drops it. A rename in one step breaks the pods of the previous version, which still serve traffic during the rollout. The reviewer checks that a DROP names the release that stopped using the column.",
+    "topic_key": "db/expand-contract",
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m022",
+    "type": "lesson",
+    "title": "Never edit a migration that has already been applied anywhere",
+    "content": "A comment fix in an old file changed its checksum and staging refused to start with `VersionMismatch(20251104120000)`. Write a new migration even for a typo. The guard `just check-migrations` compares files against `main` and fails on any changed one.",
+    "topic_key": "db/immutable-migrations",
+    "file": "scripts/check-migrations.sh",
+    "symbol": null
+  },
+  {
+    "key": "m023",
+    "type": "decision",
+    "title": "Migrations run as a Helm pre-upgrade job, not at service start",
+    "content": "With six replicas starting together the advisory lock queue made pods miss their startup probe. The `haul-migrate` job runs once before the rollout and blocks it on failure. Locally `just dev` still migrates at start through `--migrate-on-boot`.",
+    "topic_key": "deploy/migration-job",
+    "file": "deploy/charts/dispatch-api/templates/migrate-job.yaml",
+    "symbol": "haul-migrate"
+  },
+  {
+    "key": "m024",
+    "type": "discovery",
+    "title": "SET NOT NULL can skip the full table scan if a validated CHECK exists",
+    "content": "Add `CHECK (site_id IS NOT NULL) NOT VALID`, then `VALIDATE CONSTRAINT`, which takes only a SHARE UPDATE EXCLUSIVE lock, then `SET NOT NULL`, then drop the check. On `visits` (210 million rows) the exclusive lock went from 95 s to a few milliseconds.",
+    "topic_key": "db/not-null-without-scan",
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m025",
+    "type": "lesson",
+    "title": "Backfill big tables in small batches from a worker, not inside a migration",
+    "content": "Filling `jobs.region_code` in one UPDATE produced 60 GB of WAL and put the replica 25 minutes behind. `haulctl backfill` walks the primary key in batches of 5000, sleeps 100 ms, and pauses when replay lag passes 10 s. It stores its position, so it can be stopped at any time.",
+    "topic_key": "db/backfill",
+    "file": "crates/haulctl/src/backfill.rs",
+    "symbol": "run_backfill"
+  },
+  {
+    "key": "m026",
+    "type": "bugfix",
+    "title": "App crashed at start for users who skipped several releases",
+    "content": "The on-device SQLite upgrade to v14 assumed the `visit_notes` table made in v12, which was made by application code and not by the upgrade chain. People coming from v11 got `no such table: visit_notes`. Each step is now pure SQL, and a test walks from every shipped version to the latest.",
+    "topic_key": "mobile/sqlite-upgrade",
+    "file": "mobile/src/db/upgrades.ts",
+    "symbol": "upgradeLocalDb"
+  },
+  {
+    "key": "m027",
+    "type": "convention",
+    "title": "Migration files are named with a UTC timestamp and a short verb phrase",
+    "content": "Example: `20260211093000_add_site_tz.sql`; make it with `just new-migration add_site_tz`. Sequential numbers collided whenever two branches merged on the same day. CI fails when a new file sorts before the newest one on `main`.",
+    "topic_key": "db/migration-naming",
+    "file": "justfile",
+    "symbol": null
+  },
+  {
+    "key": "m028",
+    "type": "decision",
+    "title": "Crew availability is cached in Redis for 45 seconds and dropped on assignment events",
+    "content": "The board polls availability for up to 300 crews and the query costs 180 ms. `crew:avail:{tenant}:{day}` is deleted by the `visit.assigned` and `crew.updated` consumers; the TTL only covers a lost event. Rejected: a materialized view, because its refresh locked readers out.",
+    "topic_key": "cache/crew-availability",
+    "file": "crates/dispatch-api/src/crews/availability.rs",
+    "symbol": "AvailabilityCache"
+  },
+  {
+    "key": "m029",
+    "type": "bugfix",
+    "title": "Demoted managers kept their rights for up to an hour",
+    "content": "The permission set was kept in process memory by user id with a one hour TTL, and nothing cleared it when a role changed. The entry now carries `role_version`, and a bump in `memberships.role_version` makes the older one useless. The version arrives with each request's session row, so no extra query is needed.",
+    "topic_key": "cache/permissions",
+    "file": "crates/dispatch-api/src/authz/cache.rs",
+    "symbol": "PermissionCache"
+  },
+  {
+    "key": "m030",
+    "type": "bugfix",
+    "title": "Price list expiry sent hundreds of identical queries at once",
+    "content": "When the tariff entry expired, every waiting request loaded it itself, and the database CPU hit 100% each hour on the hour. We moved to moka's `get_with`, which lets one caller load while the others wait, and added 10% random spread to the TTL.",
+    "topic_key": "cache/tariff-stampede",
+    "file": "crates/billing-core/src/tariff_cache.rs",
+    "symbol": "TariffCache"
+  },
+  {
+    "key": "m031",
+    "type": "bugfix",
+    "title": "ChunkLoadError after each web release because index.html was cached by the CDN",
+    "content": "The edge kept the old index.html for an hour, and it pointed at hashed bundles already deleted from the bucket. index.html is now sent with `Cache-Control: no-cache`, the assets with `immutable`, and old bundles stay for 14 days. The error boundary also reloads once on `ChunkLoadError`.",
+    "topic_key": "web/chunk-load-error",
+    "file": "deploy/cdn/headers.json",
+    "symbol": null
+  },
+  {
+    "key": "m032",
+    "type": "discovery",
+    "title": "sccache had a zero hit rate in CI because incremental compilation was on",
+    "content": "rustc results built incrementally are never stored. Setting `CARGO_INCREMENTAL=0` in the workflow took the build of dispatch-api from 19 to 6 minutes. Check with `sccache --show-stats`: 'Non-cacheable reasons: incremental' is the sign.",
+    "topic_key": "ci/sccache",
+    "file": ".github/workflows/build.yml",
+    "symbol": "CARGO_INCREMENTAL"
+  },
+  {
+    "key": "m033",
+    "type": "convention",
+    "title": "Every Redis key starts with the service, a format version and the tenant",
+    "content": "The form is `dispatch:v3:{tenant_id}:...`, built only through `CacheKey::new`. Raise the version when the serialized struct changes; otherwise old pods and new pods read each other's bytes during a rollout. The tenant part is mandatory after a near miss where two customers shared an entry.",
+    "topic_key": "cache/key-format",
+    "file": "crates/cache/src/key.rs",
+    "symbol": "CacheKey"
+  },
+  {
+    "key": "m034",
+    "type": "bugfix",
+    "title": "Job list answered 304 Not Modified although the filter had changed",
+    "content": "The ETag was computed from the tenant's `jobs_version` only, so the browser reused the body of another filter through a proxy that ignored the query string. The hash now includes the normalized filter and the page size.",
+    "topic_key": "api/etag",
+    "file": "crates/dispatch-api/src/jobs/list.rs",
+    "symbol": "jobs_etag"
+  },
+  {
+    "key": "m035",
+    "type": "decision",
+    "title": "Geocoding answers are kept in Postgres and never expire",
+    "content": "The provider bills each lookup and customer addresses hardly change. `geocode_results` is keyed by the normalized address; dispatchers can press Relocate to overwrite a wrong pin. Rejected: Redis, since an eviction would cost real money.",
+    "topic_key": "geo/geocode-store",
+    "file": "crates/geo/src/geocode.rs",
+    "symbol": "GeocodeStore"
+  },
+  {
+    "key": "m036",
+    "type": "convention",
+    "title": "Store instants as timestamptz in UTC and keep the site's zone name beside them",
+    "content": "Columns are `timestamptz`; `sites.tz_name` holds an IANA name such as `Europe/Lisbon`, never an offset. Convert to local time only at the edges: the UI, PDFs and messages. `NaiveDateTime` in a public type fails review.",
+    "topic_key": "time/storage",
+    "file": "crates/domain/src/time.rs",
+    "symbol": "SiteClock"
+  },
+  {
+    "key": "m037",
+    "type": "bugfix",
+    "title": "Weekly visits moved by an hour when the clocks changed",
+    "content": "The generator added 7 * 24 hours to the previous UTC instant. It now adds a week to the site's local wall time and resolves the zone afterwards. A time that does not exist in spring moves forward to the first valid minute; an ambiguous one in autumn takes the earlier.",
+    "topic_key": "time/recurrence-dst",
+    "file": "crates/scheduling/src/recurrence.rs",
+    "symbol": "next_occurrence"
+  },
+  {
+    "key": "m038",
+    "type": "bugfix",
+    "title": "Date picker saved the previous day for users east of Greenwich",
+    "content": "The form called `date.toISOString().slice(0, 10)` on local midnight, which is still yesterday in UTC. Plain dates now go through `toPlainDate` and travel as `YYYY-MM-DD` strings. An ESLint rule forbids `toISOString` in `src/forms`.",
+    "topic_key": "time/date-picker-off-by-one",
+    "file": "web-console/src/forms/DateField.tsx",
+    "symbol": "toPlainDate"
+  },
+  {
+    "key": "m039",
+    "type": "discovery",
+    "title": "chrono-tz ships its own zone rules and lags behind government changes",
+    "content": "The offsets come from the crate version, not from the operating system's tzdata. A customer in Paraguay was an hour off for weeks after the country dropped seasonal time, until we bumped chrono-tz. Renovate now treats that crate as urgent.",
+    "topic_key": "time/tzdata-version",
+    "file": "Cargo.toml",
+    "symbol": "chrono-tz"
+  },
+  {
+    "key": "m040",
+    "type": "decision",
+    "title": "Invoice due dates are computed in the tenant's own time zone",
+    "content": "A payment term of 14 days ends at local midnight of the tenant's registered office, not of the site or of UTC. Accountants in New Zealand saw reminders one day early. The zone is copied to `invoices.tz_name` at issue, so a later office move changes nothing.",
+    "topic_key": "billing/due-date-zone",
+    "file": "crates/billing-core/src/terms.rs",
+    "symbol": "due_date"
+  },
+  {
+    "key": "m041",
+    "type": "bugfix",
+    "title": "Nightly export ran twice on the last Sunday of October",
+    "content": "The CronJob had `timeZone: Europe/Berlin` and `30 2 * * *`, and 02:30 happens twice that night. All CronJobs are now scheduled in UTC, and the export takes a `run_date` key with a unique constraint, so a second run ends at once.",
+    "topic_key": "jobs/cron-dst",
+    "file": "deploy/charts/exports/templates/cronjob.yaml",
+    "symbol": "nightly-export"
+  },
+  {
+    "key": "m042",
+    "type": "lesson",
+    "title": "Tests that pass only in UTC hide date bugs",
+    "content": "CI containers run in UTC, so three off-by-one-day bugs reached production. The web unit tests now run twice, with `TZ=Pacific/Auckland` and `TZ=America/St_Johns`. In Rust pass a `SiteClock`, never `Local::now()`.",
+    "topic_key": "ci/test-timezones",
+    "file": ".github/workflows/web.yml",
+    "symbol": null
+  },
+  {
+    "key": "m043",
+    "type": "decision",
+    "title": "Offline edit conflicts are settled per field, latest server receipt wins",
+    "content": "Whole-record last-write-wins lost a technician's status when the office edited the address. We compare field by field against the base version the phone sent. Free-text notes are never overwritten: both versions are kept, one under the other. Rejected: CRDTs, too heavy for forms.",
+    "topic_key": "sync/conflicts",
+    "file": "crates/sync-gateway/src/merge.rs",
+    "symbol": "merge_visit"
+  },
+  {
+    "key": "m044",
+    "type": "bugfix",
+    "title": "Deleted visits came back after a phone had been offline for weeks",
+    "content": "The phone pushed its copy as new because the server had purged the deletion marker after 7 days. Tombstones are now kept 90 days in `sync_tombstones`, and a device whose last sync is older must wipe and download everything (`RESYNC_REQUIRED`).",
+    "topic_key": "sync/tombstones",
+    "file": "crates/sync-gateway/src/tombstones.rs",
+    "symbol": "TOMBSTONE_RETENTION_DAYS"
+  },
+  {
+    "key": "m045",
+    "type": "constraint",
+    "title": "A sync push may not exceed 2 MB",
+    "content": "The gateway answers 413 `SYNC_PAYLOAD_TOO_LARGE` above `MAX_PUSH_BYTES`. The app splits its queue into batches of at most 200 operations and keeps operations on one visit together. Photos never travel in this payload, only their upload ids.",
+    "topic_key": "sync/payload-limit",
+    "file": "crates/sync-gateway/src/push.rs",
+    "symbol": "MAX_PUSH_BYTES"
+  },
+  {
+    "key": "m046",
+    "type": "decision",
+    "title": "Phones pull changes by sync_seq, not by updated_at",
+    "content": "Timestamps from several API pods are not ordered, and rows written in the same millisecond were skipped. Each write takes a number from the `sync_seq` sequence, and the phone sends `?since=<seq>`. The cost is one extra index per synced table.",
+    "topic_key": "sync/change-feed",
+    "file": "crates/sync-gateway/src/pull.rs",
+    "symbol": "pull_changes"
+  },
+  {
+    "key": "m047",
+    "type": "bugfix",
+    "title": "Phones missed rows written by long transactions",
+    "content": "A transaction could take sync_seq 501 and commit after 502 was already served, so the client's position had passed it. The feed now stops at the lowest number still in flight, read from `pg_snapshot_xmin(pg_current_snapshot())`. The effect is a slightly later delivery, never a loss.",
+    "topic_key": "sync/seq-gaps",
+    "file": "crates/sync-gateway/src/pull.rs",
+    "symbol": "safe_horizon"
+  },
+  {
+    "key": "m048",
+    "type": "convention",
+    "title": "Records created on a phone get their UUIDv7 on the phone",
+    "content": "The server accepts the client's id and treats a second insert with the same id as success, so a push sent twice does no harm. v7 keeps the B-tree index compact. Never replace the id on the server: photos and signatures already refer to it.",
+    "topic_key": "sync/client-ids",
+    "file": "mobile/src/db/ids.ts",
+    "symbol": "newLocalId"
+  },
+  {
+    "key": "m049",
+    "type": "discovery",
+    "title": "iOS gives a background refresh about 30 seconds and decides itself when",
+    "content": "`BGAppRefreshTask` may not run for a whole day if the user seldom opens the app. We push the outgoing queue first and pull second, so the crew's work leaves the phone even if time runs out. Do not promise customers live updates on a locked iPhone.",
+    "topic_key": "mobile/ios-background",
+    "file": "mobile/ios/BackgroundSync.swift",
+    "symbol": "BackgroundSync"
+  },
+  {
+    "key": "m050",
+    "type": "bugfix",
+    "title": "Android stopped sending finished visits overnight on some phones",
+    "content": "Doze mode delayed our periodic WorkManager job until morning. The upload of finished visits now uses an expedited request with `OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST`. Some vendors still kill it; the app shows how to exempt it from battery optimization.",
+    "topic_key": "mobile/android-doze",
+    "file": "mobile/android/app/src/main/java/com/haulbeam/sync/SyncWorker.kt",
+    "symbol": "SyncWorker"
+  },
+  {
+    "key": "m051",
+    "type": "constraint",
+    "title": "The API must keep working for app versions up to nine months old",
+    "content": "Large customers update devices through MDM twice a year. `MIN_SUPPORTED_APP_VERSION` is raised only with a quarter's notice; older apps get 426 `APP_UPGRADE_REQUIRED` and a store link. Removing a field from a sync answer therefore takes about three releases.",
+    "topic_key": "mobile/version-support",
+    "file": "crates/sync-gateway/src/version_gate.rs",
+    "symbol": "MIN_SUPPORTED_APP_VERSION"
+  },
+  {
+    "key": "m052",
+    "type": "lesson",
+    "title": "Forcing every device to download everything at once overloaded the gateway",
+    "content": "After the v3 format change 11,000 phones asked for a full copy within ten minutes at the start of the shift, and pull latency reached 40 s. Forced resyncs are now spread over six hours with `resync_after` derived from a hash of the device id.",
+    "topic_key": "sync/resync-stagger",
+    "file": "crates/sync-gateway/src/resync.rs",
+    "symbol": "resync_after"
+  },
+  {
+    "key": "m053",
+    "type": "bugfix",
+    "title": "Customer signatures were lost when the technician signed out",
+    "content": "Logout wiped the local database, including items still waiting to be sent. Sign-out now blocks while `pending_ops` is not empty and offers Send now or Keep signed in. A forced logout moves the queue to a sealed file that the next login of the same user restores.",
+    "topic_key": "mobile/logout-pending",
+    "file": "mobile/src/auth/signOut.ts",
+    "symbol": "signOut"
+  },
+  {
+    "key": "m054",
+    "type": "decision",
+    "title": "The local database on phones is encrypted with SQLCipher",
+    "content": "Phones get lost on sites and hold customer addresses and door codes. The database key lives in the Keychain or the Android Keystore and never leaves the device. Costs about 8% on read-heavy screens and 4 MB in the bundle.",
+    "topic_key": "mobile/local-encryption",
+    "file": "mobile/src/db/open.ts",
+    "symbol": "openLocalDb"
+  },
+  {
+    "key": "m055",
+    "type": "summary",
+    "title": "Session summary: sync-gateway pull path rewritten",
+    "content": "Replaced the updated_at feed with sequence numbers, added the safe horizon for open transactions and 90-day tombstones. p95 of a pull fell from 900 ms to 120 ms. Left open: compressing the answer, and a metric for how far each device is behind.",
+    "topic_key": null,
+    "file": "crates/sync-gateway/src/pull.rs",
+    "symbol": null
+  },
+  {
+    "key": "m056",
+    "type": "bugfix",
+    "title": "PoolTimedOut errors under load because a connection was held during an HTTP call",
+    "content": "`assign_visit` opened a transaction, then called the route optimizer for up to 8 s with the connection still checked out. Twenty dispatchers were enough to drain the pool. Do remote calls before `pool.begin()`; the guard test `no_http_in_tx` searches for the pattern.",
+    "topic_key": "db/pool-exhaustion",
+    "file": "crates/dispatch-api/src/visits/assign.rs",
+    "symbol": "assign_visit"
+  },
+  {
+    "key": "m057",
+    "type": "decision",
+    "title": "PgBouncer runs in transaction mode, so named prepared statements are off",
+    "content": "Sixty pods with 20 connections each were beyond the server's max_connections. In transaction mode a statement prepared on one backend is missing on the next (`prepared statement \"sqlx_s_4\" does not exist`), therefore `statement_cache_capacity(0)`. LISTEN/NOTIFY and session advisory locks need the direct port 5433.",
+    "topic_key": "db/pgbouncer",
+    "file": "crates/db/src/pool.rs",
+    "symbol": "connect_pool"
+  },
+  {
+    "key": "m058",
+    "type": "discovery",
+    "title": "The planner picks a nested loop for large tenants because columns are correlated",
+    "content": "`tenant_id` and `site_id` are treated as independent, so the estimate was 3 rows for 400,000. `CREATE STATISTICS jobs_tenant_site (dependencies, ndistinct)` plus ANALYZE brought the dispatch report from 48 s to 0.7 s. Adding another index had not helped.",
+    "topic_key": "db/extended-statistics",
+    "file": null,
+    "symbol": "jobs_tenant_site"
+  },
+  {
+    "key": "m059",
+    "type": "decision",
+    "title": "Tenant isolation is enforced by row level security, not only by WHERE clauses",
+    "content": "Each request runs `SET LOCAL app.tenant_id` in its transaction and policies compare against it. A forgotten filter then returns nothing instead of another customer's jobs. The price is about 3% on list queries and more care with SECURITY DEFINER functions.",
+    "topic_key": "db/rls",
+    "file": "crates/db/src/tenant.rs",
+    "symbol": "begin_for_tenant"
+  },
+  {
+    "key": "m060",
+    "type": "bugfix",
+    "title": "Isolation tests passed although the policy was missing",
+    "content": "The test role was a superuser, and superusers and table owners bypass row level security. Tests now connect as `haul_app`, and all tables have `FORCE ROW LEVEL SECURITY`. A guard lists tables with a tenant_id column but no policy.",
+    "topic_key": "db/rls-tests",
+    "file": "crates/db/tests/rls_guard.rs",
+    "symbol": "every_tenant_table_has_policy"
+  },
+  {
+    "key": "m061",
+    "type": "decision",
+    "title": "audit_events is partitioned by month and old partitions are detached after 24 months",
+    "content": "Deleting old rows took hours and left bloat; dropping a partition is instant. `haulctl partitions ensure` creates the next three months from a daily job. The primary key had to become (id, created_at), so nothing can reference an audit row by foreign key.",
+    "topic_key": "db/audit-partitions",
+    "file": "crates/haulctl/src/partitions.rs",
+    "symbol": "ensure_partitions"
+  },
+  {
+    "key": "m062",
+    "type": "lesson",
+    "title": "The outbox table grew to 30 GB while holding only a few hundred live rows",
+    "content": "Default autovacuum waits for 20% dead rows, which a queue table reaches late, and a forgotten idle transaction kept everything alive. We set `autovacuum_vacuum_scale_factor = 0.01` for it and `idle_in_transaction_session_timeout = 30s`. `pg_repack` gave the space back.",
+    "topic_key": "db/outbox-bloat",
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m063",
+    "type": "constraint",
+    "title": "Managed Postgres 16 gives us no superuser and a fixed extension list",
+    "content": "Available and used: pg_trgm, btree_gist, pg_stat_statements, pg_repack. Not available: pg_partman, pg_cron, TimescaleDB. Anything that needs `shared_preload_libraries` takes a ticket and a restart in the maintenance window.",
+    "topic_key": "db/managed-limits",
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m064",
+    "type": "bugfix",
+    "title": "Deadlock detected when two dispatchers swapped crews",
+    "content": "Each transaction locked its own visit first and the other's second, and Postgres ended one with 40P01. `lock_visits` now takes the row locks with `ORDER BY id FOR UPDATE`. Any code that locks more than one visit has to go through it.",
+    "topic_key": "db/lock-order",
+    "file": "crates/dispatch-api/src/visits/lock.rs",
+    "symbol": "lock_visits"
+  },
+  {
+    "key": "m065",
+    "type": "convention",
+    "title": "Money is a bigint of minor units with a currency code, never a float",
+    "content": "The Rust type is `Money { minor: i64, currency: Currency }`, and the JSON form is `{\"minor\": 1250, \"currency\": \"EUR\"}`. JPY has no minor unit and KWD has three digits, so never divide by 100 yourself; use `formatMoney` in the console.",
+    "topic_key": "billing/money-type",
+    "file": "crates/domain/src/money.rs",
+    "symbol": "Money"
+  },
+  {
+    "key": "m066",
+    "type": "discovery",
+    "title": "A jsonb_path_ops GIN index is three times smaller but only supports containment",
+    "content": "Custom fields on jobs are filtered with `@>`, for which `jsonb_path_ops` is enough: 1.1 GB instead of 3.4 GB. The key-exists operators `?` and `?|` cannot use it and fall back to a sequential scan. Rewrite 'has key' checks as containment.",
+    "topic_key": "db/jsonb-index",
+    "file": null,
+    "symbol": "jobs_custom_fields_gin"
+  },
+  {
+    "key": "m067",
+    "type": "decision",
+    "title": "Job search uses pg_trgm in Postgres instead of Elasticsearch",
+    "content": "Dispatchers search by address fragments, customer names and job numbers, and trigram similarity handles misspellings well enough up to 5 million jobs per tenant. A second store would have meant another sync pipeline and another place to erase personal data. Revisit when p95 goes past 300 ms.",
+    "topic_key": "search/engine",
+    "file": "crates/dispatch-api/src/jobs/search.rs",
+    "symbol": "search_jobs"
+  },
+  {
+    "key": "m068",
+    "type": "bugfix",
+    "title": "Total count made the jobs page take six seconds",
+    "content": "`SELECT count(*)` over the filtered set ran on every page change. The API now returns `total` exactly up to 1000 and `\"total_is_estimate\": true` above that, taken from the planner's row estimate. The console shows '1000+'.",
+    "topic_key": "api/list-totals",
+    "file": "crates/dispatch-api/src/jobs/list.rs",
+    "symbol": "count_capped"
+  },
+  {
+    "key": "m069",
+    "type": "convention",
+    "title": "Run cargo sqlx prepare after changing any query and commit the .sqlx folder",
+    "content": "CI builds with `SQLX_OFFLINE=true` and has no database at compile time. A missing entry fails with 'no cached data for this query'. `just db-prepare` starts a throwaway database, migrates it and regenerates the folder for the workspace.",
+    "topic_key": "db/sqlx-offline",
+    "file": ".sqlx",
+    "symbol": "SQLX_OFFLINE"
+  },
+  {
+    "key": "m070",
+    "type": "lesson",
+    "title": "Reading from the replica right after a write shows old data",
+    "content": "Dispatchers saved a visit and the refreshed board still had the old crew. After a write the API returns the WAL position in `X-Haul-Lsn`; the client sends it back and the router uses the primary until the replica has caught up. Reports always go to the replica.",
+    "topic_key": "db/replica-staleness",
+    "file": "crates/db/src/router.rs",
+    "symbol": "ReadRouter"
+  },
+  {
+    "key": "m071",
+    "type": "constraint",
+    "title": "Invoice numbers must be gapless per tenant and year",
+    "content": "Tax law in several of our countries forbids holes, so a Postgres sequence is out: a rollback burns a number. `invoice_counters` is updated with a row lock in the transaction that issues the invoice. Issuing is therefore serial per tenant, about 200 per second, which is enough.",
+    "topic_key": "billing/invoice-numbers",
+    "file": "crates/billing-core/src/numbering.rs",
+    "symbol": "next_invoice_number"
+  },
+  {
+    "key": "m072",
+    "type": "bugfix",
+    "title": "Invoice total differed by one cent from the sum of its lines",
+    "content": "VAT was rounded for each line and again on the total. Tax is now summed per rate in full precision and rounded once, half to even, and the difference is put on the largest line. E-invoicing validators reject the document otherwise with `BR-CO-15`.",
+    "topic_key": "billing/vat-rounding",
+    "file": "crates/billing-core/src/tax.rs",
+    "symbol": "allocate_tax"
+  },
+  {
+    "key": "m073",
+    "type": "decision",
+    "title": "Paylune webhooks are only a hint; we always fetch the object again",
+    "content": "Events arrive out of order and more than once: `charge.refunded` came before `charge.captured`. The handler stores the event id, answers 200 and enqueues a fetch of the current state. The signature is checked over the raw body, before any JSON parsing.",
+    "topic_key": "billing/webhooks",
+    "file": "crates/billing-worker/src/webhooks.rs",
+    "symbol": "handle_paylune_event"
+  },
+  {
+    "key": "m074",
+    "type": "bugfix",
+    "title": "Upgrading a plan in February charged too much",
+    "content": "Proration divided by 30 days instead of the real length of the billing period. It now uses whole seconds left over whole seconds in the period. Annual plans changed on 29 February renew on 28 February.",
+    "topic_key": "billing/proration",
+    "file": "crates/billing-core/src/proration.rs",
+    "symbol": "prorate"
+  },
+  {
+    "key": "m075",
+    "type": "discovery",
+    "title": "Paylune sandbox answers 200 with an error in the body",
+    "content": "Declined cards come back as HTTP 200 and `{\"status\":\"failed\",\"reason\":\"do_not_honor\"}`, while live uses 402. Our client treated 200 as paid in staging. `PayluneClient` now looks at `status` and ignores the HTTP code for charges.",
+    "topic_key": "billing/sandbox-quirk",
+    "file": "crates/billing-worker/src/paylune.rs",
+    "symbol": "PayluneClient"
+  },
+  {
+    "key": "m076",
+    "type": "convention",
+    "title": "An issued invoice is never changed; correct it with a credit note",
+    "content": "Once `invoices.issued_at` is set, a trigger refuses UPDATE on the amounts and lines with `INVOICE_IMMUTABLE`. A mistake is fixed by a credit note for the full amount and a new invoice. Support has a button for it in the console.",
+    "topic_key": "billing/credit-notes",
+    "file": "migrations/20260120101500_invoice_immutable.sql",
+    "symbol": "INVOICE_IMMUTABLE"
+  },
+  {
+    "key": "m077",
+    "type": "decision",
+    "title": "The exchange rate is fixed on the invoice at the moment of issue",
+    "content": "`invoices.fx_rate` and `fx_date` hold the central bank's daily rate, and later reports use them rather than today's rate. The accounting totals of a closed month must not move. Weekend invoices take Friday's rate.",
+    "topic_key": "billing/fx-rate",
+    "file": "crates/billing-core/src/fx.rs",
+    "symbol": "freeze_rate"
+  },
+  {
+    "key": "m078",
+    "type": "decision",
+    "title": "Invoice PDFs are rendered with Typst, not with headless Chrome",
+    "content": "Chrome needed 600 MB per worker, and its page breaks moved between versions. Typst runs in process, takes 40 ms and gives the same bytes each time. The templates are in `templates/invoice.typ`; tenants may change the logo, the colour and the footer only.",
+    "topic_key": "billing/pdf-renderer",
+    "file": "crates/billing-worker/templates/invoice.typ",
+    "symbol": "render_invoice_pdf"
+  },
+  {
+    "key": "m079",
+    "type": "decision",
+    "title": "Server data lives in TanStack Query, Zustand holds only interface state",
+    "content": "We had two copies of each visit, in the store and in the query cache, and they drifted apart. Zustand keeps things such as the open panel, the selected day and the zoom. If it came from the API it does not go into a store.",
+    "topic_key": "web/state-management",
+    "file": "web-console/src/state/uiStore.ts",
+    "symbol": "useUiStore"
+  },
+  {
+    "key": "m080",
+    "type": "bugfix",
+    "title": "Dispatch map got slower the longer it stayed open",
+    "content": "Every poll made new marker objects and never removed the listeners on the old ones; after a shift the tab used 2.3 GB. Markers are now reused by visit id in `MarkerPool`, and the effect's cleanup removes the handlers.",
+    "topic_key": "web/map-leak",
+    "file": "web-console/src/map/MarkerPool.ts",
+    "symbol": "MarkerPool"
+  },
+  {
+    "key": "m081",
+    "type": "convention",
+    "title": "Form validation schemas are generated from the OpenAPI file",
+    "content": "`pnpm gen:schemas` writes zod schemas to `src/api/generated`; forms extend them with `.superRefine` for rules across fields. Do not write a second schema by hand: the length limits had drifted, and users saw a 422 after a valid form.",
+    "topic_key": "web/form-schemas",
+    "file": "web-console/src/api/generated/schemas.ts",
+    "symbol": null
+  },
+  {
+    "key": "m082",
+    "type": "bugfix",
+    "title": "Live board went quiet after the laptop woke from sleep",
+    "content": "The WebSocket reconnected but the channel subscriptions were not sent again, so the board looked fine and showed old positions. `LiveSocket` now replays subscriptions on open and refetches the board, and a missing heartbeat for 25 s closes the socket.",
+    "topic_key": "web/live-reconnect",
+    "file": "web-console/src/live/LiveSocket.ts",
+    "symbol": "LiveSocket"
+  },
+  {
+    "key": "m083",
+    "type": "decision",
+    "title": "The jobs table renders only visible rows",
+    "content": "Tenants open lists of 20,000 jobs, and rendering all rows blocked the main thread for 5 s. We use @tanstack/react-virtual with a fixed row height of 36 px. Costs: the browser's Ctrl+F no longer finds rows off screen, and printing needs its own page.",
+    "topic_key": "web/table-virtualization",
+    "file": "web-console/src/jobs/JobsTable.tsx",
+    "symbol": "JobsTable"
+  },
+  {
+    "key": "m084",
+    "type": "preference",
+    "title": "Named exports only in the web console",
+    "content": "Default exports got a different name in every importing file and made renames miss places. The lint rule `import/no-default-export` is on; route modules loaded with `lazy` are the only exception.",
+    "topic_key": "web/named-exports",
+    "file": "web-console/eslint.config.js",
+    "symbol": null
+  },
+  {
+    "key": "m085",
+    "type": "convention",
+    "title": "Interface texts use keys by screen and meaning, never by English wording",
+    "content": "Write `jobs.list.empty`, not `noJobsFound`. Plurals go through ICU messages, because Polish has more than two forms. `pnpm i18n:check` fails on keys missing from any of the seven locales.",
+    "topic_key": "web/i18n-keys",
+    "file": "web-console/src/i18n/en.json",
+    "symbol": null
+  },
+  {
+    "key": "m086",
+    "type": "bugfix",
+    "title": "Blank page on older Safari because of a regular expression lookbehind",
+    "content": "Safari before 16.4 fails to parse `(?<=...)`, so the whole bundle does not load and nothing is reported. The expression in the phone formatter was rewritten, and `eslint-plugin-compat` now checks against our browserslist.",
+    "topic_key": "web/safari-lookbehind",
+    "file": "web-console/src/lib/phone.ts",
+    "symbol": "formatPhone"
+  },
+  {
+    "key": "m087",
+    "type": "constraint",
+    "title": "The console's first load may not exceed 350 kB gzipped",
+    "content": "Many dispatchers work through a phone's hotspot. `size-limit` runs on each pull request and fails above the budget. Heavy parts (map, charts, PDF preview) must be loaded with `lazy`; moment and lodash are not allowed.",
+    "topic_key": "web/bundle-budget",
+    "file": "web-console/.size-limit.json",
+    "symbol": null
+  },
+  {
+    "key": "m088",
+    "type": "lesson",
+    "title": "Optimistic drag and drop needs a rollback that respects newer changes",
+    "content": "When an assignment failed we restored a snapshot of the whole board and erased moves made in the meantime. Now only the moved visit is put back, and only if its version is still ours. Show the reason; a silent jump back looked like a bug to users.",
+    "topic_key": "web/optimistic-rollback",
+    "file": "web-console/src/board/useMoveVisit.ts",
+    "symbol": "useMoveVisit"
+  },
+  {
+    "key": "m089",
+    "type": "discovery",
+    "title": "Most Playwright flakes came from animations and not from the network",
+    "content": "Clicks landed on a dialog that was still sliding in. Setting `reducedMotion: 'reduce'` and waiting for `data-state=open` cut the failures from 6% to 0.3% of runs. `waitForTimeout` is forbidden in e2e specs.",
+    "topic_key": "ci/playwright-flakes",
+    "file": "web-console/playwright.config.ts",
+    "symbol": null
+  },
+  {
+    "key": "m090",
+    "type": "bugfix",
+    "title": "White flash before the dark theme was applied",
+    "content": "The theme was read from localStorage in a React effect, after the first paint. A small inline script in index.html now sets `data-theme` before the stylesheet loads. The CSP allows it by hash, so changing the script means updating `script-src`.",
+    "topic_key": "web/theme-flash",
+    "file": "web-console/index.html",
+    "symbol": "data-theme"
+  },
+  {
+    "key": "m091",
+    "type": "convention",
+    "title": "User-facing error messages are looked up by error code in errorCatalog",
+    "content": "The API sends `{ code, message, details }`; `message` is for developers and never shown. `errorCatalog.ts` maps codes to translated texts, and an unknown code shows the generic text with the request id. Add the entry in the same pull request as the new code.",
+    "topic_key": "web/error-messages",
+    "file": "web-console/src/errors/errorCatalog.ts",
+    "symbol": "errorCatalog"
+  },
+  {
+    "key": "m092",
+    "type": "decision",
+    "title": "Feature flags are served by our own API, not by a vendor",
+    "content": "Flags live in `feature_flags` with a tenant list and a percentage, and reach clients in `/v1/bootstrap`. A flag has an owner and an expiry date, and CI complains about expired ones. Vendors were rejected on price per seat and because sync must work without internet.",
+    "topic_key": "platform/feature-flags",
+    "file": "crates/dispatch-api/src/flags.rs",
+    "symbol": "FlagSet"
+  },
+  {
+    "key": "m093",
+    "type": "bugfix",
+    "title": "Keyboard users could tab out of an open dialog",
+    "content": "Focus moved to the board behind the overlay, and Enter then assigned a visit by accident. All dialogs now use the shared `Modal`, which sets `inert` on the rest of the page and returns focus to the opener.",
+    "topic_key": "web/dialog-focus",
+    "file": "web-console/src/ui/Modal.tsx",
+    "symbol": "Modal"
+  },
+  {
+    "key": "m094",
+    "type": "constraint",
+    "title": "Hosted CI runners have only 14 GB of free disk",
+    "content": "The Rust workspace with debug info plus the Docker images ended in `No space left on device (os error 28)`. We set `debug = \"line-tables-only\"` in the ci profile and delete the preinstalled Android SDK first. Larger runners cost four times as much.",
+    "topic_key": "ci/disk-space",
+    "file": ".github/workflows/build.yml",
+    "symbol": null
+  },
+  {
+    "key": "m095",
+    "type": "decision",
+    "title": "Rust tests run with nextest split over four CI machines",
+    "content": "`cargo nextest run --partition hash:$i/4` cut the wall time from 22 to 7 minutes. The archive is built once and handed to the shards. Doctests are not covered by nextest and run in their own small step.",
+    "topic_key": "ci/test-sharding",
+    "file": ".github/workflows/test.yml",
+    "symbol": null
+  },
+  {
+    "key": "m096",
+    "type": "bugfix",
+    "title": "Docker image rebuilt all dependencies on every commit",
+    "content": "`COPY . .` came before the dependency build, so any change made the layers after it stale. The Dockerfile now uses cargo-chef: cook the recipe first, copy the sources second. Image builds fell from 14 to 4 minutes.",
+    "topic_key": "ci/docker-layers",
+    "file": "deploy/docker/dispatch-api.Dockerfile",
+    "symbol": null
+  },
+  {
+    "key": "m097",
+    "type": "convention",
+    "title": "Merges go through the merge queue as squash commits",
+    "content": "Two green pull requests broke main together when merged side by side, so nobody presses Merge directly any more; use `gh pr merge --auto --squash`. The queue tests up to five pull requests as one batch. The pull request title becomes the commit subject.",
+    "topic_key": "ci/merge-queue",
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m098",
+    "type": "discovery",
+    "title": "cargo deny fails without any change on our side when a new advisory appears",
+    "content": "A RUSTSEC advisory for a transitive dependency turned every pull request red overnight. Advisories are now checked in a nightly workflow that opens an issue; pull requests check only licenses, bans and sources. Exceptions in `deny.toml` need a date and a reason.",
+    "topic_key": "ci/cargo-deny",
+    "file": "deny.toml",
+    "symbol": null
+  },
+  {
+    "key": "m099",
+    "type": "bugfix",
+    "title": "Production deploy was cancelled halfway by the next push",
+    "content": "The workflow shared one `concurrency` group with `cancel-in-progress: true`, so a new commit stopped the running release after the migration and before the rollout. Deploy jobs have their own group with `cancel-in-progress: false`; only pull request checks may be cancelled.",
+    "topic_key": "ci/concurrency-cancel",
+    "file": ".github/workflows/deploy.yml",
+    "symbol": null
+  },
+  {
+    "key": "m100",
+    "type": "convention",
+    "title": "Commit subjects follow Conventional Commits because the changelog is generated",
+    "content": "release-plz reads `feat:`, `fix:` and `feat!:` to choose the next version and write CHANGELOG.md. A subject without a type is left out of the release notes. Scopes are crate names, for example `fix(sync-gateway): ...`.",
+    "topic_key": "repo/commits",
+    "file": "release-plz.toml",
+    "symbol": null
+  },
+  {
+    "key": "m101",
+    "type": "lesson",
+    "title": "Integration tests must bind to port 0 instead of a fixed port",
+    "content": "Tests on 8081 passed alone and failed at random in parallel with `Address already in use (os error 98)`. `TestServer::spawn` binds to `127.0.0.1:0` and returns the port it got. The same goes for the fake Paylune server.",
+    "topic_key": "testing/random-port",
+    "file": "crates/test-support/src/server.rs",
+    "symbol": "TestServer"
+  },
+  {
+    "key": "m102",
+    "type": "decision",
+    "title": "Each database test gets a clone of a template database",
+    "content": "One Postgres container starts per run, migrates `haul_template` once, and each test runs `CREATE DATABASE ... TEMPLATE haul_template` in about 40 ms. A container for each test took 3 s. Wrapping tests in a rolled-back transaction was rejected, as code under test commits by itself.",
+    "topic_key": "testing/template-db",
+    "file": "crates/test-support/src/db.rs",
+    "symbol": "test_db"
+  },
+  {
+    "key": "m103",
+    "type": "preference",
+    "title": "Keep pull requests under about 400 changed lines",
+    "content": "Bigger ones waited two days on average and got shallow comments. Split groundwork (types, migration) from behaviour, and stack them if needed. Generated files and lock files do not count.",
+    "topic_key": "repo/pr-size",
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m104",
+    "type": "bugfix",
+    "title": "Console called an endpoint that had been renamed",
+    "content": "The TypeScript client had not been regenerated, and nothing noticed. CI now runs `just gen-api` and fails when `git diff --exit-code` finds changes in `openapi.json` or `src/api/generated`. Run it after touching any handler signature.",
+    "topic_key": "api/openapi-drift",
+    "file": "openapi.json",
+    "symbol": "gen-api"
+  },
+  {
+    "key": "m105",
+    "type": "constraint",
+    "title": "The Rust toolchain is pinned to 1.91.1 in rust-toolchain.toml",
+    "content": "sccache results and `.sqlx` checks depend on the same compiler everywhere. Do not call `cargo +nightly`; formatting is the one exception. Upgrades are a pull request of their own, because each release brings new clippy lints.",
+    "topic_key": "repo/toolchain",
+    "file": "rust-toolchain.toml",
+    "symbol": null
+  },
+  {
+    "key": "m106",
+    "type": "discovery",
+    "title": "Building for ARM under QEMU is ten times slower than on a native runner",
+    "content": "The emulated linux/arm64 image took 70 minutes and sometimes died with a segfault in rustc. We build each architecture on its own runner and join them with `docker buildx imagetools create`. ARM nodes saved 28% of the compute bill.",
+    "topic_key": "ci/arm-images",
+    "file": ".github/workflows/images.yml",
+    "symbol": null
+  },
+  {
+    "key": "m107",
+    "type": "decision",
+    "title": "Argo CD applies everything; nobody runs helm by hand",
+    "content": "A hotfix made by `helm upgrade` was undone by the next sync and cost an evening. Change the values in the `haul-deploy` repository, and Argo CD picks them up within three minutes. In an emergency pause auto-sync for the application first and write it in the incident channel.",
+    "topic_key": "deploy/argo",
+    "file": "deploy/argocd/applications.yaml",
+    "symbol": null
+  },
+  {
+    "key": "m108",
+    "type": "bugfix",
+    "title": "Users saw 502 for a few seconds on each deploy",
+    "content": "Pods stopped listening on SIGTERM while the ingress still sent them traffic. A `preStop` sleep of 10 s lets the endpoints update, then axum's `with_graceful_shutdown` finishes the open requests. `terminationGracePeriodSeconds` is 45.",
+    "topic_key": "deploy/graceful-shutdown",
+    "file": "deploy/charts/dispatch-api/templates/deployment.yaml",
+    "symbol": "with_graceful_shutdown"
+  },
+  {
+    "key": "m109",
+    "type": "lesson",
+    "title": "Rolling back the image does not roll back the schema",
+    "content": "We returned to the earlier version after a bad release, but the new migration had already dropped `jobs.legacy_ref`, and the old code failed on every query. Down migrations are not written here. Before dropping anything make sure that the version you would return to no longer needs it.",
+    "topic_key": "deploy/rollback-schema",
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m110",
+    "type": "bugfix",
+    "title": "billing-worker OOMKilled at month end",
+    "content": "All invoices of a run were collected in a Vec before rendering, 1.8 GB for the biggest tenant against a limit of 1 GiB. Rendering is now a stream with `buffer_unordered(4)`. Raising the limit had only moved the crash by two months.",
+    "topic_key": "billing/oom",
+    "file": "crates/billing-worker/src/month_end.rs",
+    "symbol": "run_month_end"
+  },
+  {
+    "key": "m111",
+    "type": "convention",
+    "title": "Settings come from HAUL__ variables with a double underscore between levels",
+    "content": "`HAUL__DB__MAX_CONNECTIONS=20` maps to `db.max_connections` in `config/default.toml`. A single underscore is part of the name, so `HAUL_DB_MAX_CONNECTIONS` is silently ignored. `dispatch-api config print` shows the final values and where each came from.",
+    "topic_key": "platform/config-env",
+    "file": "crates/config/src/lib.rs",
+    "symbol": "Settings"
+  },
+  {
+    "key": "m112",
+    "type": "constraint",
+    "title": "No production releases on Fridays after 14:00 or in the last two days of a month",
+    "content": "Month end is when customers issue most invoices, and support is thin at weekends. The deploy workflow refuses with `DEPLOY_FROZEN` in those windows. `--override-freeze` needs the on-call engineer's approval and is meant for fixes only.",
+    "topic_key": "deploy/freeze",
+    "file": ".github/workflows/deploy.yml",
+    "symbol": "DEPLOY_FROZEN"
+  },
+  {
+    "key": "m113",
+    "type": "decision",
+    "title": "New versions get 10% of the traffic for 15 minutes before the rest",
+    "content": "Argo Rollouts compares the 5xx rate and p95 of the canary with the stable pods, and aborts by itself when they are worse. Migrations have to be done before the canary starts. sync-gateway is excluded, as its sockets are long-lived and the comparison means nothing.",
+    "topic_key": "deploy/canary",
+    "file": "deploy/charts/dispatch-api/templates/rollout.yaml",
+    "symbol": null
+  },
+  {
+    "key": "m114",
+    "type": "bugfix",
+    "title": "A slow database made Kubernetes restart every healthy pod",
+    "content": "The liveness probe ran `SELECT 1`, so ten seconds of database trouble killed all replicas and the cold start made it worse. `/livez` checks only that the process answers; `/readyz` checks the database and takes the pod out of rotation without restarting it.",
+    "topic_key": "deploy/probes",
+    "file": "crates/dispatch-api/src/health.rs",
+    "symbol": "livez"
+  },
+  {
+    "key": "m115",
+    "type": "discovery",
+    "title": "CPU is the wrong autoscaling signal for sync-gateway",
+    "content": "Pods were full at 9,000 open sockets while the CPU showed 20%, so the autoscaler never added any. We scale on the `gateway_open_connections` metric with a target of 5,000 per pod. Scaling down is limited to one pod every five minutes, so that phones do not all reconnect together.",
+    "topic_key": "deploy/gateway-autoscaling",
+    "file": "deploy/charts/sync-gateway/templates/hpa.yaml",
+    "symbol": "gateway_open_connections"
+  },
+  {
+    "key": "m116",
+    "type": "convention",
+    "title": "Staging gets an anonymized copy of production every night",
+    "content": "The job runs `haulctl anonymize` on a restored snapshot: names, addresses, phones and mails are replaced, amounts stay. Your own test data on staging is gone at 03:00 UTC. To keep a tenant, add its id to `staging-keep.toml`.",
+    "topic_key": "env/staging-data",
+    "file": "crates/haulctl/src/anonymize.rs",
+    "symbol": "anonymize"
+  },
+  {
+    "key": "m117",
+    "type": "lesson",
+    "title": "TLS certificate expired although cert-manager was installed",
+    "content": "The DNS challenge had failed for 60 days after the DNS provider's API permissions changed, and nobody read the events. We now alert when any certificate has under 14 days left, measured from outside with blackbox_exporter. Installed automation is not the same as working automation.",
+    "topic_key": "ops/cert-expiry",
+    "file": "deploy/monitoring/certs.rules.yaml",
+    "symbol": null
+  },
+  {
+    "key": "m118",
+    "type": "decision",
+    "title": "Secrets come from Vault through External Secrets, never from Helm values",
+    "content": "The chart holds only the path; the operator writes a Kubernetes Secret and refreshes it hourly. Pods restart on a change through the Reloader annotation. For local work copy `.env.example` and fill it from the team vault.",
+    "topic_key": "platform/secrets",
+    "file": "deploy/charts/common/templates/external-secret.yaml",
+    "symbol": null
+  },
+  {
+    "key": "m119",
+    "type": "bugfix",
+    "title": "Large job photos failed with 413 before reaching our code",
+    "content": "The nginx ingress limits request bodies to 1 MB by default, and the answer was an HTML page that the app could not read. The upload route now has `nginx.ingress.kubernetes.io/proxy-body-size: 25m`; all other routes keep the small limit.",
+    "topic_key": "deploy/ingress-body-size",
+    "file": "deploy/charts/uploads/templates/ingress.yaml",
+    "symbol": "proxy-body-size"
+  },
+  {
+    "key": "m120",
+    "type": "convention",
+    "title": "Every span carries tenant_id and request_id",
+    "content": "`TraceLayer` reads or makes `X-Request-Id`, puts it in the root span and returns it in the response. Background work copies the id from the outbox event, so a click can be followed into the billing worker. Never put names or addresses in span fields.",
+    "topic_key": "observability/span-fields",
+    "file": "crates/telemetry/src/layer.rs",
+    "symbol": "TraceLayer"
+  },
+  {
+    "key": "m121",
+    "type": "discovery",
+    "title": "Head sampling at 5% threw away almost all failed requests",
+    "content": "The decision was made before the outcome was known, so the traces we needed were usually missing. The collector now does tail sampling: it keeps all errors, everything slower than 2 s and 5% of the rest. It needs 4 GB of memory for a 10 s decision window.",
+    "topic_key": "observability/tail-sampling",
+    "file": "deploy/monitoring/otel-collector.yaml",
+    "symbol": null
+  },
+  {
+    "key": "m122",
+    "type": "bugfix",
+    "title": "Prometheus ran out of memory because of raw paths in a label",
+    "content": "`http_requests_total` used the full URL, so each job id made a new series, 3 million in all. The label is now axum's `MatchedPath` (`/v1/jobs/{id}`). A test fails when a label can take a value from the user.",
+    "topic_key": "observability/metric-cardinality",
+    "file": "crates/telemetry/src/metrics.rs",
+    "symbol": "MatchedPath"
+  },
+  {
+    "key": "m123",
+    "type": "decision",
+    "title": "We page on error budget burn, not on single thresholds",
+    "content": "CPU and single 5xx alerts woke people 14 times in one month with nothing to do. Two alerts remain for each service: 14.4x burn over one hour pages, 3x over six hours opens a ticket. The objective is 99.9% for the API and 99.5% for the console.",
+    "topic_key": "observability/alerting",
+    "file": "deploy/monitoring/slo.rules.yaml",
+    "symbol": null
+  },
+  {
+    "key": "m124",
+    "type": "lesson",
+    "title": "Panics inside tokio::spawn disappear unless somebody joins the task",
+    "content": "The outbox relay died at 02:00, and the process looked healthy for six hours. Long-lived tasks go through `Supervisor::spawn`, which logs the panic, counts it and restarts the task or ends the process. A dropped JoinHandle is a review comment.",
+    "topic_key": "rust/task-panics",
+    "file": "crates/runtime/src/supervisor.rs",
+    "symbol": "Supervisor"
+  },
+  {
+    "key": "m125",
+    "type": "convention",
+    "title": "Client mistakes are logged at info, only our own faults at error",
+    "content": "A 4xx is the caller's problem and must not raise the error rate; a 5xx is logged once, at the place where it becomes a response. Do not log and return the same error at each level: one failure used to give five lines.",
+    "topic_key": "observability/log-levels",
+    "file": "crates/dispatch-api/src/error.rs",
+    "symbol": null
+  },
+  {
+    "key": "m126",
+    "type": "preference",
+    "title": "Use tracing with fields, not println or formatted strings",
+    "content": "Write `info!(visit_id = %id, \"visit assigned\")` rather than putting the id into the text. Then Loki can filter by field and the message stays constant. Clippy denies `print_stdout` outside haulctl.",
+    "topic_key": "rust/structured-logs",
+    "file": "clippy.toml",
+    "symbol": null
+  },
+  {
+    "key": "m127",
+    "type": "convention",
+    "title": "Libraries define errors with thiserror, binaries may use anyhow",
+    "content": "Handlers return `ApiError`, which knows the HTTP status and a stable code. `From` conversions live beside the library error, not in the handler. Never match on an error's text; if you need to tell cases apart, add a variant.",
+    "topic_key": "rust/errors",
+    "file": "crates/dispatch-api/src/error.rs",
+    "symbol": "ApiError"
+  },
+  {
+    "key": "m128",
+    "type": "bugfix",
+    "title": "Login bursts made unrelated requests slow",
+    "content": "Argon2 hashing takes about 90 ms and ran directly on the async worker threads, so eight logins stalled the whole runtime. It now runs in `spawn_blocking` behind a semaphore of 4. Look for the same pattern in anything that hashes, compresses or renders.",
+    "topic_key": "rust/blocking-hash",
+    "file": "crates/auth-core/src/password.rs",
+    "symbol": "verify_password"
+  },
+  {
+    "key": "m129",
+    "type": "decision",
+    "title": "axum was chosen over actix-web for all HTTP services",
+    "content": "We already use tower middleware in the gRPC clients, and the same layers for timeouts, tracing and limits work in axum. Actix was slightly faster in our benchmark, but our time goes to the database. Extractors must stay thin; the logic belongs in the domain crates.",
+    "topic_key": "rust/web-framework",
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m130",
+    "type": "bugfix",
+    "title": "Live board froze because a lock was held across an await",
+    "content": "`crew_board` kept a `std::sync::Mutex` guard while sending to a slow socket, and all other tasks waited for it. The code now clones the snapshot, drops the guard and then sends. `clippy::await_holding_lock` is set to deny.",
+    "topic_key": "rust/lock-across-await",
+    "file": "crates/sync-gateway/src/crew_board.rs",
+    "symbol": "crew_board"
+  },
+  {
+    "key": "m131",
+    "type": "convention",
+    "title": "No unwrap or expect in request handlers",
+    "content": "A panic in a handler closes the connection with no error body and no code. Return `ApiError::internal` with context instead. `expect` is fine in tests and at start-up when the message says what the operator must fix.",
+    "topic_key": "rust/no-unwrap",
+    "file": "Cargo.toml",
+    "symbol": null
+  },
+  {
+    "key": "m132",
+    "type": "decision",
+    "title": "Each tenant may make 600 API calls a minute, counted with a token bucket",
+    "content": "The bucket lives in Redis and allows bursts of 100. Above that the answer is 429 `RATE_LIMITED` with `Retry-After`. Mobile sync is counted apart, so that a noisy integration cannot stop the crews. Enterprise tenants get their own number in `tenant_limits`.",
+    "topic_key": "api/rate-limit",
+    "file": "crates/dispatch-api/src/limits.rs",
+    "symbol": "TenantBucket"
+  },
+  {
+    "key": "m133",
+    "type": "bugfix",
+    "title": "All anonymous visitors shared one rate limit",
+    "content": "The login limiter took the peer address, which behind the ingress is always the ingress itself, so one attacker locked everybody out. It now reads the rightmost untrusted address of `X-Forwarded-For`, using `TRUSTED_PROXY_CIDRS`. Never trust the first value: the client writes it.",
+    "topic_key": "api/limiter-client-ip",
+    "file": "crates/dispatch-api/src/limits.rs",
+    "symbol": "TRUSTED_PROXY_CIDRS"
+  },
+  {
+    "key": "m134",
+    "type": "discovery",
+    "title": "serde flatten and deny_unknown_fields do not work together",
+    "content": "With both attributes on a struct every flattened field is reported as unknown at run time, and the compiler says nothing. We dropped `flatten` in request bodies and repeat the paging fields. Flatten also turns off zero-copy and made the big sync payload 30% slower.",
+    "topic_key": "rust/serde-flatten",
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m135",
+    "type": "convention",
+    "title": "The API is versioned by a date in the X-Haul-Version header",
+    "content": "Old behaviour is kept as small transforms at the edge in `compat/`, newest first, so the handlers know only the current form. A missing header means the version pinned when the integration was made. A new version is needed only for breaking changes; adding a field is not one.",
+    "topic_key": "api/versioning",
+    "file": "crates/dispatch-api/src/compat/mod.rs",
+    "symbol": "ApiVersion"
+  },
+  {
+    "key": "m136",
+    "type": "bugfix",
+    "title": "Older apps crashed on a visit status they did not know",
+    "content": "We added `awaiting_parts`, and the generated decoder on phones threw `Unknown enum value`, which stopped the whole sync. Clients now map unknown values to `other`, in Rust with `#[serde(other)]`. For apps already out there the server sends `on_hold` below version 5.2.",
+    "topic_key": "sync/unknown-enum",
+    "file": "crates/domain/src/visit_status.rs",
+    "symbol": "VisitStatus"
+  },
+  {
+    "key": "m137",
+    "type": "decision",
+    "title": "Route planning uses OR-Tools in a Python sidecar, not our own solver",
+    "content": "Our greedy heuristic drove 18% more kilometres than the solver on real days. The sidecar speaks gRPC and holds no state, so it can be scaled alone. The price is one Python image to maintain and a slower cold start.",
+    "topic_key": "routing/solver",
+    "file": "services/route-optimizer/server.py",
+    "symbol": "RouteOptimizer"
+  },
+  {
+    "key": "m138",
+    "type": "constraint",
+    "title": "The route optimizer must answer within 8 seconds",
+    "content": "Dispatchers wait for it in the dialog, and the ingress cuts at 10 s. `ROUTE_SOLVER_BUDGET_MS` is 8000; the solver returns the best plan found so far, marked `\"optimal\": false`. More than 120 stops go to the nightly batch instead.",
+    "topic_key": "routing/time-budget",
+    "file": "services/route-optimizer/server.py",
+    "symbol": "ROUTE_SOLVER_BUDGET_MS"
+  },
+  {
+    "key": "m139",
+    "type": "bugfix",
+    "title": "Routes went through the ocean because coordinates were swapped",
+    "content": "GeoJSON is longitude first and our `LatLng` is latitude first, and the optimizer client passed the pair on as it was. Conversion now happens only in `LatLng::to_geojson`. A test with a point in Lisbon catches a swap, since the swapped one lands off East Africa.",
+    "topic_key": "routing/lat-lng-order",
+    "file": "crates/geo/src/latlng.rs",
+    "symbol": "LatLng"
+  },
+  {
+    "key": "m140",
+    "type": "preference",
+    "title": "Prefer a small enum over a bool parameter",
+    "content": "`assign(visit, crew, true, false)` cannot be read at the call site. Write `Notify::Crew` or `Overlap::Allow`. This holds for TypeScript as well: use an options object with literal types.",
+    "topic_key": "rust/enum-over-bool",
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m141",
+    "type": "summary",
+    "title": "Session summary: auth hardening",
+    "content": "Shortened access tokens to 15 minutes, turned on refresh rotation with reuse detection, moved services to service account tokens and redacted headers in traces. Every user had to sign in again once. Not done yet: passkeys, and a screen where users can see and end their sessions.",
+    "topic_key": null,
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m142",
+    "type": "summary",
+    "title": "Incident summary: API down for 40 minutes on 14 April",
+    "content": "A migration waited for a lock on `visits`, requests piled up behind it, and retries from three layers kept the database at 100% after the lock was gone. We killed the ALTER and turned off the console's polling with a flag. Follow-ups: lock_timeout in all migrations, a retry budget, and liveness without the database.",
+    "topic_key": null,
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m143",
+    "type": "summary",
+    "title": "Session summary: web console performance pass",
+    "content": "Virtualized the jobs table, fixed the marker leak on the map, split the charts into their own chunk. Largest contentful paint went from 4.1 s to 1.6 s on a mid-range laptop. Still slow: the monthly report page, which loads all visits at once.",
+    "topic_key": null,
+    "file": null,
+    "symbol": null
+  },
+  {
+    "key": "m144",
+    "type": "decision",
+    "title": "Deleted jobs go to a trash for 30 days before they are purged",
+    "content": "`jobs.deleted_at` hides the row, and all reads go through the view `live_jobs`. Admins restore from the trash screen. The nightly `purge_trash` job removes older ones with their photos. Unique job numbers use a partial index `WHERE deleted_at IS NULL`.",
+    "topic_key": "jobs/trash",
+    "file": "crates/dispatch-api/src/jobs/trash.rs",
+    "symbol": "purge_trash"
+  },
+  {
+    "key": "m145",
+    "type": "constraint",
+    "title": "Personal data must be erased within 30 days of a request",
+    "content": "`haulctl gdpr erase --customer` clears name, phone, mail and address, and replaces them in audit_events by a pseudonym; invoices stay, since tax law requires ten years. Backups expire after 35 days, which legal accepted. New tables with personal data have to be listed in `erasure_map.toml`.",
+    "topic_key": "privacy/erasure",
+    "file": "crates/haulctl/src/gdpr.rs",
+    "symbol": "erase_customer"
+  },
+  {
+    "key": "m146",
+    "type": "bugfix",
+    "title": "Customers received the same visit reminder two or three times",
+    "content": "Every notifier replica ran the reminder loop. A claim with `UPDATE ... WHERE reminded_at IS NULL RETURNING id` now decides who sends. An advisory lock was tried first and did not hold behind the pooler.",
+    "topic_key": "notify/duplicate-reminders",
+    "file": "crates/notifier/src/reminders.rs",
+    "symbol": "claim_due_reminders"
+  },
+  {
+    "key": "m147",
+    "type": "convention",
+    "title": "No messages to customers between 21:00 and 08:00 at the site",
+    "content": "`QuietHours::next_allowed` moves a text or mail to the next morning in the site's local time. Messages to our own crews are exempt, and so is 'technician is on the way'. Tenants may widen the window but not narrow it.",
+    "topic_key": "notify/quiet-hours",
+    "file": "crates/notifier/src/quiet_hours.rs",
+    "symbol": "QuietHours"
+  },
+  {
+    "key": "m148",
+    "type": "discovery",
+    "title": "One curly quote more than doubles the price of a text message",
+    "content": "Any character outside GSM-7 switches the whole message to UCS-2, where a segment holds 70 characters instead of 160. `normalize_sms` replaces typographic quotes, dashes and non-breaking spaces. Polish and Greek texts stay as they are, and the template editor shows the segment count.",
+    "topic_key": "notify/sms-segments",
+    "file": "crates/notifier/src/sms.rs",
+    "symbol": "normalize_sms"
+  },
+  {
+    "key": "m149",
+    "type": "bugfix",
+    "title": "Accents were garbled when the CSV export was opened in Excel",
+    "content": "Excel assumes the local code page unless the file starts with a byte order mark. We write the UTF-8 BOM and use `;` as separator for locales with a decimal comma. Cells that begin with `=`, `+`, `-` or `@` get a leading apostrophe against formula injection.",
+    "topic_key": "export/csv-excel",
+    "file": "crates/exports/src/csv.rs",
+    "symbol": "write_csv"
+  },
+  {
+    "key": "m150",
+    "type": "lesson",
+    "title": "A load test with one tenant says nothing about production",
+    "content": "All requests hit the same cached rows and the same partition, and we announced 4,000 requests per second. With 500 tenants of real sizes it was 900. `loadgen --tenants 500 --skew zipf` is the baseline now, run against staging and never against production.",
+    "topic_key": "testing/load-test",
+    "file": "tools/loadgen/src/main.rs",
+    "symbol": "loadgen"
+  }
+]

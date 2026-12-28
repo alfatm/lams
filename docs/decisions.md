@@ -32,6 +32,29 @@ part of the contract:
 | Descriptions of the save, revise and search tools (to come) | English only: search matches words, so a record in another language is not found and gets duplicated. Quote original strings verbatim. |
 | The `not_english` error | in the answer itself |
 
+## Search by words and by meaning, added up
+
+| On 60 held-out queries | Answer in the first 8 | MRR | Paraphrases in the first 8 |
+|---|---|---|---|
+| words and typos | 0.67 | 0.62 | 0.20 |
+| words, typos and meaning | 0.86 | 0.78 | 0.65 |
+
+The notes and the queries were written without knowledge of the search code. The weights were chosen on the other 60
+queries, where the figures are the same. `just eval` repeats the measurement.
+
+- **Scores are added, not ranks.** Reciprocal rank fusion, the usual choice, was worse (MRR 0.65 against 0.78 on the
+  tuning half): it forgets that an exact name matched perfectly while the nearest meaning is only the least bad one.
+- **No answer is not recognized.** For a query that no memory answers the scores look like those of a hard paraphrase,
+  so the search says `weak` instead of hiding results.
+- **The model is `bge-small-en-v1.5`**, run by a library in pure Rust: about 20 ms for a memory and 6 ms for a query,
+  and the build downloads no foreign binaries. **Cost:** English only, and it reads about the first 350 words of a
+  memory; the rest is found by words.
+- **The model is optional.** Saving never fails because of it, and the search says that it is degraded.
+- **Meanings are compared one by one, without an index:** pgrust 0.4-beta has no working one, and an exact answer needs
+  no tuning.
+- **Speed:** a whole `lams search` over 50,000 memories takes about 0.4 s, of which loading the model is a good part. A
+  misspelled query takes up to 2.6 s there: every misspelled word is compared with the words of all memories.
+
 ## A text with a secret is refused, not cleaned
 
 A secret that got in is hard to get out: it stays in the write-ahead log and in backups, and other hosts have copied it.
