@@ -1,5 +1,6 @@
 //! LAMS: Local-first Agent Memory Server.
 
+pub mod access;
 pub mod error;
 pub mod gate;
 pub mod memory;

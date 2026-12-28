@@ -6,7 +6,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// Shapes that are a secret wherever they stand.
-const SHAPES: [(&str, &str); 24] = [
+const SHAPES: [(&str, &str); 25] = [
+    ("LAMS token", r"\blams_[0-9a-f]{64}\b"),
     ("private key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"),
     ("private key", r"\bAGE-SECRET-KEY-1[0-9A-Z]{50,}"),
     ("JSON web token", r"\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"),
@@ -225,6 +226,7 @@ mod tests {
     #[test]
     fn secrets_are_found_by_their_shape() {
         for (kind, text) in [
+            ("LAMS token", format!("lams_{}", "a1b2".repeat(16))),
             ("private key", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc".to_owned()),
             ("private key", "-----BEGIN PGP PRIVATE KEY BLOCK-----".into()),
             ("private key", format!("AGE-SECRET-KEY-1{}", "Q2".repeat(29))),

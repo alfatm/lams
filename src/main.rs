@@ -1,3 +1,4 @@
+use std::env::VarError;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -5,13 +6,14 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use lams::access::{Area, Caller, Level};
 use lams::error::without_secrets;
 use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
 use lams::model::{self, Model};
 use lams::project::Place;
 use lams::store::search::{LIMIT_MAX, Query};
 use lams::store::{Binding, Store};
-use lams::{Error, Result};
+use lams::{Error, Result, gate};
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use uuid::Uuid;
@@ -26,6 +28,9 @@ struct Cli {
     /// The directory whose project is meant
     #[arg(short = 'C', long, default_value = ".", global = true)]
     directory: PathBuf,
+    /// Who writes it. A token has a name of its own
+    #[arg(long, env = "LAMS_AUTHOR", default_value = "cli", global = true)]
+    author: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -48,6 +53,12 @@ enum Command {
     /// The local model of meanings
     #[command(subcommand)]
     Model(ModelCommand),
+    /// Agents and programs with a token of their own
+    #[command(subcommand)]
+    Principal(PrincipalCommand),
+    /// Who changed what
+    #[command(subcommand)]
+    Audit(AuditCommand),
     /// Show a memory with its current revision
     Get { id: Uuid },
     /// Write a new revision of a memory
@@ -58,6 +69,72 @@ enum Command {
         /// The revision you have read
         #[arg(long)]
         expected_revision: Uuid,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrincipalCommand {
+    /// Make a principal and print its token, once
+    Add {
+        name: String,
+    },
+    /// Let it read or write an area
+    Grant {
+        name: String,
+        #[command(flatten)]
+        area: AreaArgs,
+        #[arg(long, value_enum)]
+        level: Level,
+    },
+    /// Take a grant back
+    Ungrant {
+        name: String,
+        #[command(flatten)]
+        area: AreaArgs,
+    },
+    /// Make its token useless for good
+    Revoke {
+        name: String,
+    },
+    List,
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct AreaArgs {
+    /// One project
+    #[arg(long)]
+    project: Option<Uuid>,
+    /// The global memories
+    #[arg(long)]
+    global: bool,
+    /// The global memories and every project, also those to come
+    #[arg(long)]
+    all: bool,
+}
+
+impl AreaArgs {
+    fn area(&self) -> Area {
+        match (self.project, self.global) {
+            (Some(id), _) => Area::Project(id),
+            (None, true) => Area::Global,
+            (None, false) => Area::All,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum AuditCommand {
+    /// Show the newest entries
+    Log {
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(i64).range(1..=10_000))]
+        limit: i64,
+    },
+    /// Check that neither the log nor a memory was changed past LAMS
+    Verify {
+        /// A head that an earlier check printed
+        #[arg(long)]
+        head: Option<String>,
     },
 }
 
@@ -124,9 +201,6 @@ struct SourceArgs {
     /// The agent session it comes from
     #[arg(long)]
     session: Option<String>,
-    /// Who writes it
-    #[arg(long, env = "LAMS_AUTHOR", default_value = "cli")]
-    author: String,
 }
 
 #[derive(Args)]
@@ -202,14 +276,29 @@ async fn main() -> ExitCode {
 }
 
 /// With the model, for the commands that read or write meanings: loading it takes a moment.
-async fn open_with_model(options: PgConnectOptions) -> Result<Store> {
+async fn with_model(store: Store) -> Store {
     let directory = model::directory().map_err(|error| error.to_string());
     let model = directory.and_then(|directory| Model::load(&directory));
-    Ok(Store::open(options).await?.with_model(model))
+    store.with_model(model)
+}
+
+/// As the principal of `LAMS_TOKEN` when it is set. It is no flag: other users see the arguments of a process.
+async fn open(options: PgConnectOptions, author: &str) -> Result<Store> {
+    let store = Store::open(options).await?;
+    match std::env::var("LAMS_TOKEN") {
+        Ok(token) => store.sign_in(&token).await,
+        Err(VarError::NotPresent) => {
+            gate::check_name(author)?;
+            Ok(store.acting_as(Caller::Owner { name: author.into() }))
+        }
+        Err(VarError::NotUnicode(_)) => Err(Error::TokenRefused),
+    }
 }
 
 async fn run(cli: Cli) -> Result<Value> {
     let options = || connect_options(cli.database_url.as_deref());
+    let author = cli.author.as_str();
+    let open = async || open(options()?, author).await;
     let directory = cli.directory.as_path();
     match cli.command {
         Command::Init => {
@@ -221,7 +310,7 @@ async fn run(cli: Cli) -> Result<Value> {
             Ok(json!({ "migrated": true }))
         }
         Command::Project(command) => {
-            let store = Store::open(options()?).await?;
+            let store = open().await?;
             let place = Place::of(directory).await?;
             let project = match command {
                 ProjectCommand::Show => store.resolve(&place).await?,
@@ -236,21 +325,21 @@ async fn run(cli: Cli) -> Result<Value> {
             };
             Ok(json!({ "project": project, "remote": place.remote, "path": place.path }))
         }
-        Command::Save(args) => save(&open_with_model(options()?).await?, directory, args).await,
-        Command::Get { id } => Ok(json!(Store::open(options()?).await?.get(id).await?)),
+        Command::Save(args) => save(&with_model(open().await?).await, directory, author, args).await,
+        Command::Get { id } => Ok(json!(open().await?.get(id).await?)),
         Command::Search(args) => {
-            let store = open_with_model(options()?).await?;
+            let store = with_model(open().await?).await;
             let query = Query { text: args.query, limit: args.limit.into(), kinds: args.kinds, session: args.session };
             Ok(json!(store.search(&Place::of(directory).await?, &query).await?))
         }
-        Command::Reindex => Ok(json!(open_with_model(options()?).await?.reindex().await?)),
+        Command::Reindex => Ok(json!(with_model(open().await?).await.reindex().await?)),
         Command::Model(ModelCommand::Install { from }) => {
             let directory = model::directory()?;
             model::install(&directory, from.as_deref())?;
             Ok(json!({ "model": model::ID, "directory": directory }))
         }
         Command::Revise(args) => {
-            let store = open_with_model(options()?).await?;
+            let store = with_model(open().await?).await;
             let place = Place::of(directory).await?;
             let changes = Changes {
                 kind: args.kind,
@@ -262,17 +351,33 @@ async fn run(cli: Cli) -> Result<Value> {
                 expires_at: args.expires_at,
                 clear: args.clear,
             };
-            let (source, author) = source(args.source, &place);
-            Ok(json!(store.revise(args.id, args.expected_revision, changes, source, author).await?))
+            let source = source(args.source, &place);
+            Ok(json!(store.revise(args.id, args.expected_revision, changes, source, author.into()).await?))
         }
+        Command::Principal(command) => {
+            let store = open().await?;
+            match command {
+                PrincipalCommand::Add { name } => {
+                    let token = store.add_principal(&name).await?;
+                    return Ok(json!({ "name": name, "token": token }));
+                }
+                PrincipalCommand::Grant { name, area, level } => store.grant(&name, area.area(), Some(level)).await?,
+                PrincipalCommand::Ungrant { name, area } => store.grant(&name, area.area(), None).await?,
+                PrincipalCommand::Revoke { name } => store.revoke(&name).await?,
+                PrincipalCommand::List => {}
+            }
+            Ok(json!({ "principals": store.principals().await? }))
+        }
+        Command::Audit(AuditCommand::Log { limit }) => Ok(json!({ "entries": open().await?.audit(limit).await? })),
+        Command::Audit(AuditCommand::Verify { head }) => Ok(json!(open().await?.verify(head.as_deref()).await?)),
         Command::Forget { id, expected_revision } => {
-            Store::open(options()?).await?.forget(id, expected_revision).await?;
+            open().await?.forget(id, expected_revision).await?;
             Ok(json!({ "id": id, "forgotten": true }))
         }
     }
 }
 
-async fn save(store: &Store, directory: &Path, args: SaveArgs) -> Result<Value> {
+async fn save(store: &Store, directory: &Path, author: &str, args: SaveArgs) -> Result<Value> {
     let place = Place::of(directory).await?;
     let scope = match args.scope {
         ScopeName::Global => Scope::Global,
@@ -286,7 +391,7 @@ async fn save(store: &Store, directory: &Path, args: SaveArgs) -> Result<Value> 
             Scope::Session(session.ok_or_else(|| Error::invalid("session", "the session scope needs --session"))?)
         }
     };
-    let (source, author) = source(args.source, &place);
+    let source = source(args.source, &place);
     let draft = Draft {
         kind: args.kind.as_str().to_owned(),
         title: args.title,
@@ -296,14 +401,14 @@ async fn save(store: &Store, directory: &Path, args: SaveArgs) -> Result<Value> 
         review_at: args.review_at,
         expires_at: args.expires_at,
         source,
-        author,
+        author: author.into(),
     };
     Ok(json!(store.save(&place, &scope, &draft).await?))
 }
 
-fn source(args: SourceArgs, place: &Place) -> (Source, String) {
-    let SourceArgs { file, symbol, session, author } = args;
-    (Source { branch: place.branch.clone(), commit: place.commit.clone(), file, symbol, session }, author)
+fn source(args: SourceArgs, place: &Place) -> Source {
+    let SourceArgs { file, symbol, session } = args;
+    Source { branch: place.branch.clone(), commit: place.commit.clone(), file, symbol, session }
 }
 
 fn text(argument: String) -> Result<String> {

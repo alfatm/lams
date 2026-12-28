@@ -9,7 +9,9 @@ use serde::Serialize;
 use sqlx::PgTransaction;
 use uuid::Uuid;
 
+use super::audit::Event;
 use super::{Store, resolve};
+use crate::access::{Area, Level};
 use crate::memory::{Kind, Scope};
 use crate::project::Place;
 use crate::rank::{Lanes, Term, merge};
@@ -67,7 +69,8 @@ pub struct Hit {
     pub conflict: bool,
 }
 
-/// The current revisions that a place may see: `$1` project, `$2` branch, `$3` session, `$4` types.
+/// The current revisions that a place may see: `$1` project, `$2` branch, `$3` session, `$4` types,
+/// `$5` whether the global ones too.
 macro_rules! visible {
     ($select:literal, $join:literal, $rest:literal) => {
         concat!(
@@ -76,7 +79,7 @@ macro_rules! visible {
             " FROM revision r JOIN memory_head h ON h.revision_id = r.id JOIN memory m ON m.id = r.memory_id ",
             $join,
             " WHERE m.forgotten_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > now()) \
-             AND (m.scope = 'global' OR (m.project_id = $1 AND (m.scope = 'project' \
+             AND ((m.scope = 'global' AND $5) OR (m.project_id = $1 AND (m.scope = 'project' \
              OR (m.scope = 'branch' AND m.scope_key = $2) OR (m.scope = 'session' AND m.scope_key = $3)))) \
              AND ($4::text[] IS NULL OR r.type = ANY($4)) ",
             $rest
@@ -96,16 +99,30 @@ struct Viewer<'a> {
     branch: Option<&'a str>,
     session: Option<&'a str>,
     kinds: Option<Vec<&'static str>>,
+    global: bool,
 }
 
 macro_rules! bind_viewer {
     ($query:expr, $viewer:expr) => {
-        $query.bind($viewer.project).bind($viewer.branch).bind($viewer.session).bind(&$viewer.kinds)
+        $query
+            .bind($viewer.project)
+            .bind($viewer.branch)
+            .bind($viewer.session)
+            .bind(&$viewer.kinds)
+            .bind($viewer.global)
     };
 }
 
 impl Store {
     pub async fn search(&self, place: &Place, query: &Query) -> Result<Found> {
+        let found = self.try_search(place, query).await;
+        match found {
+            Ok(found) => Ok(found),
+            Err(error) => Err(self.refused(Event::new("search"), error).await),
+        }
+    }
+
+    async fn try_search(&self, place: &Place, query: &Query) -> Result<Found> {
         if query.text.trim().is_empty() {
             return Err(Error::invalid("query", "it is empty"));
         }
@@ -118,11 +135,14 @@ impl Store {
             Err(reason) => Err(reason.clone()),
         };
         let mut tx = self.pool.begin().await?;
+        let project = resolve(&mut tx, place).await?.id;
+        self.require(&mut tx, Area::Project(project), Level::Read).await?;
         let viewer = Viewer {
-            project: resolve(&mut tx, place).await?.id,
+            project,
             branch: place.branch.as_deref(),
             session: query.session.as_deref(),
             kinds: (!query.kinds.is_empty()).then(|| query.kinds.iter().map(|kind| kind.as_str()).collect()),
+            global: self.is_allowed(&mut tx, Area::Global, Level::Read).await?,
         };
         let total = bind_viewer!(sqlx::query_scalar::<_, i64>(visible!("count(*)", "", "")), viewer)
             .fetch_one(&mut *tx)
@@ -153,6 +173,7 @@ impl Store {
 
     /// Gives a meaning to the revisions that have none for the present model.
     pub async fn reindex(&self) -> Result<Reindexed> {
+        self.require_owner()?;
         let model = self.model.as_ref().map_err(|reason| Error::ModelUnavailable(reason.clone()))?;
         let mut done = Reindexed::default();
         let mut after = Uuid::nil();
@@ -215,9 +236,9 @@ async fn hits(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>, best: &[Uuid], wo
         sqlx::query_as::<_, HitRow>(visible!(
             "m.id, r.id AS revision, r.type AS kind, r.title, r.content, m.scope, r.topic_key, \
              r.source ->> 'file' AS file, r.author, r.created_at, r.pinned, \
-             coalesce(r.review_at <= now(), false) AS review_due, m.id = ANY($6) AS conflict",
+             coalesce(r.review_at <= now(), false) AS review_due, m.id = ANY($7) AS conflict",
             "",
-            "AND r.id = ANY($5)"
+            "AND r.id = ANY($6)"
         )),
         viewer
     )
@@ -258,9 +279,9 @@ async fn by_word(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>, stem: &str) ->
     // Weights from the content up to the title.
     let rows = bind_viewer!(
         sqlx::query_as::<_, (Uuid, f32, i64)>(visible!(
-            "r.id, ts_rank('{0.1, 0.4, 0.7, 1}', r.stems, $5::tsquery) AS rank, count(*) OVER ()",
+            "r.id, ts_rank('{0.1, 0.4, 0.7, 1}', r.stems, $6::tsquery) AS rank, count(*) OVER ()",
             "",
-            "AND r.stems @@ $5::tsquery ORDER BY rank DESC, r.id LIMIT $6"
+            "AND r.stems @@ $6::tsquery ORDER BY rank DESC, r.id LIMIT $7"
         )),
         viewer
     )
@@ -279,9 +300,9 @@ async fn by_misspelled_word(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>, wor
     sqlx::query("SELECT set_config('pg_trgm.word_similarity_threshold', '0.4', true)").execute(&mut **tx).await?;
     let rows = bind_viewer!(
         sqlx::query_as::<_, (Uuid, f32, i64)>(visible!(
-            "r.id, word_similarity($5, r.words) AS rank, count(*) OVER ()",
+            "r.id, word_similarity($6, r.words) AS rank, count(*) OVER ()",
             "",
-            "AND $5 <% r.words ORDER BY rank DESC, r.id LIMIT $6"
+            "AND $6 <% r.words ORDER BY rank DESC, r.id LIMIT $7"
         )),
         viewer
     )
@@ -295,9 +316,9 @@ async fn by_misspelled_word(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>, wor
 async fn by_meaning(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>, meaning: Vec<f32>) -> Result<Vec<(Uuid, f32)>> {
     let rows = bind_viewer!(
         sqlx::query_as::<_, (Uuid, f64)>(visible!(
-            "r.id, 1 - (e.meaning <=> $5::real[]::vector) AS likeness",
-            "JOIN embedding e ON e.revision_id = r.id AND e.model = $6",
-            "ORDER BY likeness DESC, r.id LIMIT $7"
+            "r.id, 1 - (e.meaning <=> $6::real[]::vector) AS likeness",
+            "JOIN embedding e ON e.revision_id = r.id AND e.model = $7",
+            "ORDER BY likeness DESC, r.id LIMIT $8"
         )),
         viewer
     )
@@ -313,7 +334,7 @@ async fn with_meaning(tx: &mut PgTransaction<'_>, viewer: &Viewer<'_>) -> Result
     let count = bind_viewer!(
         sqlx::query_scalar::<_, i64>(visible!(
             "count(*)",
-            "JOIN embedding e ON e.revision_id = r.id AND e.model = $5",
+            "JOIN embedding e ON e.revision_id = r.id AND e.model = $6",
             ""
         )),
         viewer

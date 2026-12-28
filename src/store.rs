@@ -12,12 +12,17 @@ use sqlx::types::Json;
 use sqlx::{Connection, PgConnection, PgTransaction};
 use uuid::Uuid;
 
+use crate::access::{Area, Caller, Level};
 use crate::memory::{Changes, Draft, Memory, Revision, Saved, Scope, Source};
 use crate::model::Model;
 use crate::project::{self, Place, Project};
 use crate::{Error, Result, gate, words};
 
+pub mod audit;
+pub mod principals;
 pub mod search;
+
+use audit::{Event, digest, record};
 
 /// For a server that accepts the connection and then stays silent.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,6 +34,16 @@ pub struct Store {
     pool: PgPool,
     /// Without it, why: saving and the search by words work all the same.
     model: std::result::Result<Model, String>,
+    caller: Caller,
+}
+
+/// Where a memory lives. It never moves.
+#[derive(Debug, Clone)]
+struct Home {
+    memory: Uuid,
+    project: Option<Uuid>,
+    scope: String,
+    scope_key: Option<String>,
 }
 
 /// The project a directory is bound to by hand.
@@ -52,11 +67,25 @@ impl Store {
         }
         connection.close().await?;
         let pool = PgPoolOptions::new().max_connections(8).connect_lazy_with(options);
-        Ok(Self { pool, model: Err("no model was loaded".into()) })
+        let caller = Caller::Owner { name: "owner".into() };
+        Ok(Self { pool, model: Err("no model was loaded".into()), caller })
     }
 
     pub fn with_model(self, model: std::result::Result<Model, String>) -> Self {
         Self { model, ..self }
+    }
+
+    /// The owner unless told otherwise: whoever has the database's address can do everything anyway.
+    pub fn acting_as(self, caller: Caller) -> Self {
+        Self { caller, ..self }
+    }
+
+    /// A principal cannot write in another name.
+    fn author(&self, claimed: String) -> String {
+        match &self.caller {
+            Caller::Owner { .. } => claimed,
+            Caller::Principal { name, .. } => name.clone(),
+        }
     }
 
     /// `None` when the model cannot tell: the memory is saved without it, and `reindex` catches up.
@@ -90,11 +119,13 @@ impl Store {
     pub async fn resolve(&self, place: &Place) -> Result<Project> {
         let mut tx = self.pool.begin().await?;
         let project = resolve(&mut tx, place).await?;
+        self.require(&mut tx, Area::Project(project.id), Level::Read).await?;
         tx.commit().await?;
         Ok(project)
     }
 
     pub async fn bind(&self, place: &Place, binding: Binding) -> Result<Project> {
+        self.require_owner()?;
         let (kind, key) = match &place.remote {
             Some(remote) => ("remote", remote),
             None => ("path", &place.path),
@@ -149,15 +180,26 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        let event = Event { subject: Some(format!("{kind} {key}")), project: Some(target.id), ..Event::new("bind") };
+        record(&mut tx, &self.caller, event).await?;
         tx.commit().await?;
         Ok(target)
     }
 
     /// Saves for the project of the place; a global memory belongs to none.
     pub async fn save(&self, place: &Place, scope: &Scope, draft: &Draft) -> Result<Saved> {
+        let saved = self.try_save(place, scope, draft).await;
+        match saved {
+            Ok(saved) => Ok(saved),
+            Err(error) => Err(self.refused(Event::new("save"), error).await),
+        }
+    }
+
+    async fn try_save(&self, place: &Place, scope: &Scope, draft: &Draft) -> Result<Saved> {
+        let draft = Draft { author: self.author(draft.author.clone()), ..draft.clone() };
         gate::check_scope(scope)?;
-        gate::check(draft)?;
-        let meaning = self.meaning(draft).await;
+        gate::check(&draft)?;
+        let meaning = self.meaning(&draft).await;
         let saved = Saved { id: Uuid::now_v7(), revision: Uuid::now_v7() };
         let mut tx = self.pool.begin().await?;
         // In this transaction, so that the project cannot be bound elsewhere before the memory is in it.
@@ -165,27 +207,40 @@ impl Store {
             Scope::Global => None,
             Scope::Project | Scope::Branch(_) | Scope::Session(_) => Some(resolve(&mut tx, place).await?.id),
         };
+        self.require(&mut tx, Area::of_memory(project), Level::Write).await?;
         let (scope, scope_key) = scope.columns();
+        let home = Home { memory: saved.id, project, scope: scope.into(), scope_key: scope_key.map(str::to_owned) };
         sqlx::query("INSERT INTO memory (id, project_id, scope, scope_key) VALUES ($1, $2, $3, $4)")
-            .bind(saved.id)
-            .bind(project)
-            .bind(scope)
-            .bind(scope_key)
+            .bind(home.memory)
+            .bind(home.project)
+            .bind(&home.scope)
+            .bind(&home.scope_key)
             .execute(&mut *tx)
             .await?;
-        insert_revision(&mut tx, saved, draft, meaning).await?;
+        let digest = insert_revision(&mut tx, saved.revision, &home, &draft, meaning).await?;
+        record(&mut tx, &self.caller, Event { digest: Some(digest), ..home.event("save", saved.revision) }).await?;
         tx.commit().await?;
         Ok(saved)
     }
 
     pub async fn get(&self, id: Uuid) -> Result<Memory> {
+        let memory = self.try_get(id).await;
+        match memory {
+            Ok(memory) => Ok(memory),
+            Err(error) => Err(self.refused(Event { memory: Some(id), ..Event::new("get") }, error).await),
+        }
+    }
+
+    async fn try_get(&self, id: Uuid) -> Result<Memory> {
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query_as::<_, (Option<Uuid>, String, Option<String>, bool)>(
             "SELECT project_id, scope, scope_key, forgotten_at IS NOT NULL FROM memory WHERE id = $1",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
         let (project_id, scope, scope_key, forgotten) = row.ok_or(Error::NotFound(id))?;
+        self.require(&mut tx, Area::of_memory(project_id), Level::Read).await?;
         if forgotten {
             return Err(Error::Forgotten(id));
         }
@@ -196,7 +251,7 @@ impl Store {
              FROM memory_head h JOIN revision r ON r.id = h.revision_id WHERE h.memory_id = $1 ORDER BY r.id",
         )
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         // A memory is stored together with its first revision, so it was forgotten since the statement above.
         if rows.is_empty() {
@@ -215,8 +270,23 @@ impl Store {
         source: Source,
         author: String,
     ) -> Result<Saved> {
+        let revised = self.try_revise(id, expected, changes, source, self.author(author)).await;
+        match revised {
+            Ok(saved) => Ok(saved),
+            Err(error) => Err(self.refused(Event { memory: Some(id), ..Event::new("revise") }, error).await),
+        }
+    }
+
+    async fn try_revise(
+        &self,
+        id: Uuid,
+        expected: Uuid,
+        changes: Changes,
+        source: Source,
+        author: String,
+    ) -> Result<Saved> {
         let mut tx = self.pool.begin().await?;
-        expect_current(&mut tx, id, expected).await?;
+        self.lock_current(&mut tx, id, expected).await?;
         let base = sqlx::query_as::<_, RevisionRow>(
             "SELECT id, '{}'::uuid[] AS parents, type AS kind, title, content, topic_key, pinned, review_at, \
              expires_at, source, author, created_at FROM revision WHERE id = $1",
@@ -237,76 +307,98 @@ impl Store {
         let meaning = self.meaning(&draft).await;
         let saved = Saved { id, revision: Uuid::now_v7() };
         let mut tx = self.pool.begin().await?;
-        expect_current(&mut tx, id, expected).await?;
+        let home = self.lock_current(&mut tx, id, expected).await?;
         sqlx::query("DELETE FROM memory_head WHERE memory_id = $1 AND revision_id = $2")
             .bind(id)
             .bind(expected)
             .execute(&mut *tx)
             .await?;
-        insert_revision(&mut tx, saved, &draft, meaning).await?;
+        let digest = insert_revision(&mut tx, saved.revision, &home, &draft, meaning).await?;
         sqlx::query("INSERT INTO revision_parent (revision_id, parent_id) VALUES ($1, $2)")
             .bind(saved.revision)
             .bind(expected)
             .execute(&mut *tx)
             .await?;
+        let event = Event { digest: Some(digest), previous: vec![expected], ..home.event("revise", saved.revision) };
+        record(&mut tx, &self.caller, event).await?;
         tx.commit().await?;
         Ok(saved)
     }
 
     /// Erases every revision and leaves the tombstone. Forgetting twice is no error.
     pub async fn forget(&self, id: Uuid, expected: Uuid) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        match expect_current(&mut tx, id, expected).await {
-            Err(Error::Forgotten(_)) => return Ok(()),
-            other => other?,
+        let forgotten = self.try_forget(id, expected).await;
+        match forgotten {
+            Ok(()) | Err(Error::Forgotten(_)) => Ok(()),
+            Err(error) => Err(self.refused(Event { memory: Some(id), ..Event::new("forget") }, error).await),
         }
+    }
+
+    async fn try_forget(&self, id: Uuid, expected: Uuid) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let home = self.lock_current(&mut tx, id, expected).await?;
         sqlx::query("DELETE FROM revision WHERE memory_id = $1").bind(id).execute(&mut *tx).await?;
         sqlx::query("UPDATE memory SET forgotten_at = now() WHERE id = $1").bind(id).execute(&mut *tx).await?;
+        let event = Event { memory: Some(id), project: home.project, previous: vec![expected], ..Event::new("forget") };
+        record(&mut tx, &self.caller, event).await?;
         tx.commit().await?;
         Ok(())
     }
+
+    /// Locks the memory until the transaction ends and checks that the caller may change it and has read its
+    /// only current revision.
+    async fn lock_current(&self, tx: &mut PgTransaction<'_>, id: Uuid, expected: Uuid) -> Result<Home> {
+        let row = sqlx::query_as::<_, (Option<Uuid>, String, Option<String>, bool)>(
+            "SELECT project_id, scope, scope_key, forgotten_at IS NOT NULL FROM memory WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let (project, scope, scope_key, forgotten) = row.ok_or(Error::NotFound(id))?;
+        self.require(tx, Area::of_memory(project), Level::Write).await?;
+        if forgotten {
+            return Err(Error::Forgotten(id));
+        }
+        let current = sqlx::query_scalar::<_, Uuid>(
+            "SELECT revision_id FROM memory_head WHERE memory_id = $1 ORDER BY revision_id",
+        )
+        .bind(id)
+        .fetch_all(&mut **tx)
+        .await?;
+        if current != [expected] {
+            return Err(Error::RevisionConflict { expected, current });
+        }
+        Ok(Home { memory: id, project, scope, scope_key })
+    }
 }
 
-/// Locks the memory until the transaction ends and checks that the caller has read its only current revision.
-async fn expect_current(tx: &mut PgTransaction<'_>, id: Uuid, expected: Uuid) -> Result<()> {
-    let forgotten =
-        sqlx::query_scalar::<_, bool>("SELECT forgotten_at IS NOT NULL FROM memory WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or(Error::NotFound(id))?;
-    if forgotten {
-        return Err(Error::Forgotten(id));
+impl Home {
+    fn event(&self, action: &'static str, revision: Uuid) -> Event {
+        Event { project: self.project, memory: Some(self.memory), revision: Some(revision), ..Event::new(action) }
     }
-    let current =
-        sqlx::query_scalar::<_, Uuid>("SELECT revision_id FROM memory_head WHERE memory_id = $1 ORDER BY revision_id")
-            .bind(id)
-            .fetch_all(&mut **tx)
-            .await?;
-    if current != [expected] {
-        return Err(Error::RevisionConflict { expected, current });
-    }
-    Ok(())
 }
 
+/// Returns the digest for the audit.
 async fn insert_revision(
     tx: &mut PgTransaction<'_>,
-    saved: Saved,
+    id: Uuid,
+    home: &Home,
     draft: &Draft,
     meaning: Option<Vec<f32>>,
-) -> Result<()> {
+) -> Result<String> {
+    let (salt, created_at) = (Uuid::new_v4(), Utc::now());
     let title = words::plain(&draft.title);
     let about = [&draft.topic_key, &draft.source.file, &draft.source.symbol];
     let about = words::plain(&about.into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join(" "));
     let content = words::plain(&draft.content);
     sqlx::query(
         "INSERT INTO revision (id, memory_id, type, title, content, topic_key, pinned, review_at, expires_at, \
-         source, author, words, stems) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
+         source, author, words, stems, salt, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, \
          concat_ws(' ', $12::text, $13::text, $14::text), setweight(to_tsvector('english', $12), 'A') \
-         || setweight(to_tsvector('english', $13), 'B') || setweight(to_tsvector('english', $14), 'C'))",
+         || setweight(to_tsvector('english', $13), 'B') || setweight(to_tsvector('english', $14), 'C'), $15, $16)",
     )
-    .bind(saved.revision)
-    .bind(saved.id)
+    .bind(id)
+    .bind(home.memory)
     .bind(&draft.kind)
     .bind(&draft.title)
     .bind(&draft.content)
@@ -319,17 +411,19 @@ async fn insert_revision(
     .bind(title)
     .bind(about)
     .bind(content)
+    .bind(salt)
+    .bind(created_at)
     .execute(&mut **tx)
     .await?;
     if let Some(meaning) = meaning {
-        search::insert_meaning(tx, saved.revision, meaning).await?;
+        search::insert_meaning(tx, id, meaning).await?;
     }
     sqlx::query("INSERT INTO memory_head (memory_id, revision_id) VALUES ($1, $2)")
-        .bind(saved.id)
-        .bind(saved.revision)
+        .bind(home.memory)
+        .bind(id)
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    Ok(digest(salt, id, home, draft, created_at))
 }
 
 /// The binding stays as it is until the transaction ends.

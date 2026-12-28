@@ -2,8 +2,8 @@
 
 Local-first Agent Memory Server: what coding agents learn about a project, kept on your own machine.
 
-Work in progress. Today it is a command line that saves, finds, revises and forgets memories. There is no MCP server,
-no access control and no synchronization yet. **Do not store secrets in it**: the filter knows common shapes only.
+Work in progress. Today it is a command line that saves, finds, revises and forgets memories. There is no MCP server
+and no synchronization yet. **Do not store secrets in it**: the filter knows common shapes only.
 
 ## Install
 
@@ -86,6 +86,29 @@ When the `origin` of a directory changes and its project has memories, LAMS answ
 again: the repository may have been renamed, or another one may have taken its place. An `origin` you have already
 answered for is not asked about again. Memories stay in the project they were saved in, also when a repository is bound
 elsewhere later.
+
+### Access
+
+Whoever has the address of the database is the owner and may do everything. Agents that go through LAMS get a token
+instead, and see only what it was granted:
+
+```sh
+lams principal add claude                                  # prints the token, once
+lams principal grant claude --project <id> --level write   # or --global, or --all
+lams principal revoke claude                               # at once and for good
+LAMS_TOKEN=<token> lams search "retries"
+```
+
+Binding projects, principals, the audit and `reindex` stay with the owner.
+
+### Audit
+
+Every change, refused access and refused secret is in a log with its author, but without any text of a memory. Reading
+is not logged. `lams audit log` shows it.
+
+`lams audit verify` finds entries, memories and tombstones that were changed, added or removed past LAMS. It prints the
+`head` of the log. Keep that somewhere else: `lams audit verify --head <head>` later proves that nothing up to there
+was rewritten or cut off. Without it, somebody with full access to the database can rewrite the log as a whole.
 
 ## Development
 

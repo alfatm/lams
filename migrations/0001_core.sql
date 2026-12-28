@@ -49,7 +49,9 @@ CREATE TABLE revision (
     expires_at timestamptz,
     source     jsonb NOT NULL,
     author     text NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now(),
+    created_at timestamptz NOT NULL,
+    -- Goes into the digest that the audit keeps, and is erased with the text.
+    salt       uuid NOT NULL,
     -- Made from the text above for the search: its plain words, and their stems with weights.
     words      text NOT NULL,
     stems      tsvector NOT NULL,
@@ -80,3 +82,44 @@ CREATE TABLE embedding (
     meaning     vector(384) NOT NULL,
     PRIMARY KEY (revision_id, model)
 );
+
+CREATE TABLE principal (
+    id         uuid PRIMARY KEY,
+    name       text NOT NULL UNIQUE,
+    token_hash text NOT NULL UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    revoked_at timestamptz
+);
+
+-- The area is `all`, `global` or the id of a project.
+CREATE TABLE access_grant (
+    principal_id uuid NOT NULL REFERENCES principal (id),
+    area         text NOT NULL,
+    level        text NOT NULL CHECK (level IN ('read', 'write')),
+    PRIMARY KEY (principal_id, area)
+);
+
+-- No references: an entry outlives what it tells about. No texts of memories, for the same reason.
+CREATE TABLE audit (
+    seq          bigint PRIMARY KEY,
+    at           timestamptz NOT NULL,
+    actor        text NOT NULL,
+    principal_id uuid,
+    action       text NOT NULL,
+    result       text NOT NULL,
+    subject      text,
+    project_id   uuid,
+    memory_id    uuid,
+    revision_id  uuid,
+    previous     uuid[] NOT NULL,
+    digest       text,
+    hash         text NOT NULL
+);
+
+-- One row: the end of the chain. Its lock puts the writers of the log in a line.
+CREATE TABLE audit_head (
+    one  boolean PRIMARY KEY DEFAULT true CHECK (one),
+    seq  bigint NOT NULL,
+    hash text NOT NULL
+);
+INSERT INTO audit_head (seq, hash) VALUES (0, '');

@@ -98,6 +98,28 @@ contract: changing it would split the memories of every project.
 - Binding a repository to another project is refused when it was the only way to the memories of its project, because they
   would vanish from sight. The one exception is a path whose repository has a remote by now: LAMS asked, and the user has chosen.
 
+## The owner is whoever reaches the database
+
+A token limits an agent that talks to LAMS. It cannot limit a program that has the password of the database, so LAMS
+does not pretend to: without a token the command line acts as the owner.
+
+- A refused access says `forbidden`, not `not_found`: the ids cannot be guessed, and an agent that is told the truth
+  asks its owner instead of saving a duplicate.
+- Rights are read from the database with every operation, so a revocation counts at once.
+- A principal's memories carry its own name, whatever author it claims.
+- An empty `LAMS_TOKEN` is an error. Falling back to the owner would turn a broken setting into full rights.
+
+## The audit proves changes without keeping texts
+
+Each entry holds the hash of the one before and a digest of the revision it tells about, so a changed memory is noticed
+as well as a changed log.
+
+- **Forgotten stays forgotten.** The digest is salted, and the salt is erased with the text. Otherwise a short secret
+  could be found out by trying.
+- **Limit:** the chain cannot stop somebody who rewrites all of it. A head noted down elsewhere can.
+- **Cost:** writers of one host commit one after another. Reads are not logged, because each would become a write.
+- Each host will have its own log. Hosts that work offline have no common order of events, and none is promised.
+
 ## An empty database is never filled on its own
 
 Only `lams init` creates the schema. A lost volume looks exactly like a first install, and a server that quietly started

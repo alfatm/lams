@@ -1,67 +1,22 @@
 //! The store against a real pgrust. Run with `just test`, which starts one.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
-use std::str::FromStr;
 
+use common::{Letters, database, draft, empty_database, nowhere, remote, retitle, sql};
+use lams::Error;
+use lams::access::{Area, Level};
 use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
 use lams::model::{DIMENSIONS, Embed, Model};
 use lams::project::Place;
 use lams::store::search::{Found, Query, Reindexed};
 use lams::store::{Binding, Store};
-use lams::{Error, Result};
+use sqlx::Executor;
 use sqlx::postgres::PgConnectOptions;
-use sqlx::{AssertSqlSafe, ConnectOptions, Executor, PgConnection};
 use uuid::Uuid;
-
-/// An empty database of this test's own. The server is a throwaway, so nothing drops it.
-async fn empty_database() -> PgConnectOptions {
-    let url = std::env::var("LAMS_TEST_DATABASE_URL").expect("run the tests with `just test`");
-    let server = PgConnectOptions::from_str(&url).unwrap();
-    let name = format!("t_{}", Uuid::new_v4().simple());
-    let mut connection = server.connect().await.unwrap();
-    connection.execute(AssertSqlSafe(format!("CREATE DATABASE {name}"))).await.unwrap();
-    server.database(&name)
-}
-
-async fn database() -> (PgConnectOptions, Store) {
-    let options = empty_database().await;
-    Store::init(&options).await.unwrap();
-    let store = Store::open(options.clone()).await.unwrap();
-    (options, store)
-}
-
-async fn sql(options: &PgConnectOptions) -> PgConnection {
-    options.connect().await.unwrap()
-}
-
-fn draft(title: &str) -> Draft {
-    Draft {
-        kind: Kind::Decision.as_str().into(),
-        title: title.into(),
-        content: "Keep the token in the keyring".into(),
-        topic_key: Some("auth/token".into()),
-        pinned: false,
-        review_at: None,
-        expires_at: "2030-01-01T00:00:00Z".parse().ok(),
-        source: Source { file: Some("src/auth.rs".into()), ..Source::default() },
-        author: "alice".into(),
-    }
-}
-
-fn remote(key: &str) -> Place {
-    Place { remote: Some(key.into()), path: format!("/{key}"), branch: None, commit: None }
-}
-
-fn nowhere() -> Place {
-    Place { remote: None, path: "/nowhere".into(), branch: None, commit: None }
-}
-
-async fn retitle(store: &Store, id: Uuid, expected: Uuid, title: &str) -> Result<lams::memory::Saved> {
-    let changes = Changes { title: Some(title.into()), ..Changes::default() };
-    store.revise(id, expected, changes, Source::default(), "bob".into()).await
-}
 
 fn git(dir: &Path, args: &[&str]) {
     let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
@@ -125,26 +80,23 @@ async fn whole_life(store: &Store) {
     assert_eq!(search(store, &cloned, "!?").await.results[0].kind, "decision");
     store.reindex().await.unwrap();
 
+    let name = run.to_string();
+    let agent = store.clone().sign_in(&store.add_principal(&name).await.unwrap()).await.unwrap();
+    assert_eq!(agent.get(first.id).await.unwrap_err().code(), "forbidden");
+    store.grant(&name, Area::Project(project.id), Some(Level::Read)).await.unwrap();
+    agent.get(first.id).await.unwrap();
+    assert_eq!(search(&agent, &cloned, &word).await.results[0].id, marked.id);
+    store.revoke(&name).await.unwrap();
+    assert!(store.principals().await.unwrap().iter().any(|principal| principal.name == name && principal.revoked));
+    assert_eq!(store.audit(1).await.unwrap()[0].action, "principal_revoke");
+    store.verify(None).await.unwrap();
+
     let stale = retitle(store, first.id, first.revision, "Three").await.unwrap_err();
     assert!(matches!(stale, Error::RevisionConflict { current, .. } if current == [second.revision]));
     let stale = store.forget(first.id, first.revision).await.unwrap_err();
     assert_eq!(stale.code(), "revision_conflict");
     store.forget(first.id, second.revision).await.unwrap();
     assert_eq!(store.get(first.id).await.unwrap_err().code(), "forgotten");
-}
-
-/// Texts with the same letters mean the same to it.
-struct Letters;
-
-impl Embed for Letters {
-    fn embed(&self, text: &str) -> std::result::Result<Vec<f32>, String> {
-        let mut meaning = vec![0.0; DIMENSIONS];
-        meaning[0] = 1.0;
-        for letter in text.bytes() {
-            meaning[usize::from(letter)] += 1.0;
-        }
-        Ok(meaning)
-    }
 }
 
 async fn search(store: &Store, place: &Place, text: &str) -> Found {
@@ -393,8 +345,8 @@ async fn two_current_revisions_are_shown_as_a_conflict_and_block_a_blind_change(
     let apart = Uuid::now_v7();
     let mut connection = sql(&options).await;
     sqlx::query(
-        "INSERT INTO revision (id, memory_id, type, title, content, pinned, source, author, words, stems) \
-         VALUES ($1, $2, 'decision', 'There', 'x', false, '{}', 'peer', 'there x', '')",
+        "INSERT INTO revision (id, memory_id, type, title, content, pinned, source, author, words, stems, salt, created_at) \
+         VALUES ($1, $2, 'decision', 'There', 'x', false, '{}', 'peer', 'there x', '', $2, now())",
     )
     .bind(apart)
     .bind(saved.id)
@@ -779,6 +731,7 @@ async fn the_command_line_answers_in_one_envelope() {
     run(&url, &["init"]);
     let saved = run(&url, &["save", "--scope", "global", "--type", "lesson", "--title", "Lantern", "--content", "C"]);
     let id = saved["data"]["id"].as_str().unwrap();
+    let head = run(&url, &["audit", "verify"])["data"]["head"].as_str().unwrap().to_owned();
     let revision = saved["data"]["revision"].as_str().unwrap();
     assert_eq!(run(&url, &["get", id])["data"]["current"][0]["type"], "lesson");
     let elsewhere = tempfile::tempdir().unwrap();
@@ -789,6 +742,22 @@ async fn the_command_line_answers_in_one_envelope() {
     let stale = run(&url, &["forget", id, "--expected-revision", id]);
     assert_eq!(stale["error"]["current_revisions"][0], revision);
     run(&url, &["forget", id, "--expected-revision", revision]);
+    assert_eq!(run(&url, &["audit", "verify", "--head", &head])["data"]["entries"], 2);
+    assert_eq!(run(&url, &["audit", "log"])["data"]["entries"][0]["action"], "forget");
+    let token = run(&url, &["principal", "add", "bot"])["data"]["token"].as_str().unwrap().to_owned();
+    run(&url, &["principal", "grant", "bot", "--global", "--level", "read"]);
+    let as_bot = |token: &str, args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_lams"))
+            .envs([("LAMS_DATABASE_URL", url.as_str()), ("LAMS_TOKEN", token)])
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["error"]["code"].clone()
+    };
+    assert_eq!(as_bot(&token, &["get", id]), "forgotten");
+    assert_eq!(as_bot(&token, &["principal", "list"]), "forbidden");
+    // An empty token is a mistake in the settings, not the owner.
+    assert_eq!(as_bot("", &["get", id]), "token_refused");
     let closed = "postgres://nobody:hunter2@127.0.0.1:1/none";
     let refused = run(closed, &["get", id]);
     assert_eq!(refused["error"]["code"], "database_unavailable");

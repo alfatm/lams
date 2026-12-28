@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 use tract_onnx::prelude::*;
 
+use crate::access::hex;
 use crate::{Error, Result};
 
 /// Stored beside every vector: vectors of different models cannot be compared.
@@ -120,7 +121,7 @@ fn read_pinned(dir: &Path, (name, _, checksum): &PinnedFile) -> std::result::Res
 }
 
 fn check(name: &str, bytes: &[u8], checksum: &str) -> std::result::Result<(), String> {
-    let found: String = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    let found = hex(&Sha256::digest(bytes));
     if found == checksum { Ok(()) } else { Err(format!("{name} is not the pinned file: its SHA-256 is {found}")) }
 }
 
