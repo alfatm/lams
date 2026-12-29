@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -45,10 +46,11 @@ pub const BODY_MAX: usize = 64 * 1024 * 1024;
 
 const CONNECT: Duration = Duration::from_secs(5);
 /// A page is merged before it is answered.
-const ANSWER: Duration = Duration::from_secs(60);
+const ANSWER: Duration = Duration::from_secs(120);
 /// For a whole connection. A host that needs longer calls again and goes on where it was.
 const CONNECTION: Duration = Duration::from_secs(15 * 60);
-/// Strangers can hold the line too, before they are asked for their key.
+/// For whoever has not shown a known key by then, so that strangers do not take all the places.
+const STRANGER: Duration = Duration::from_secs(10);
 const CONNECTIONS: usize = 64;
 
 /// The key of this host. Whoever has the file is this host to all the others.
@@ -285,10 +287,14 @@ pub fn address(url: &str) -> Result<(String, u16)> {
 
 /// Whom the requests of a connection come from: the hash of the certificate whose key it has proved to have.
 #[derive(Debug, Clone)]
-pub struct Fingerprint(pub String);
+pub struct Shown {
+    pub fingerprint: String,
+    /// Set when a peer with this key was found.
+    pub is_known: Arc<AtomicBool>,
+}
 
-/// Serves other hosts for as long as the process lives.
-pub async fn serve(listener: TcpListener, identity: &Identity, router: Router) -> Result<()> {
+/// What answers the calls of other hosts.
+pub fn acceptor(identity: &Identity) -> Result<TlsAcceptor> {
     let failed = |error: rustls::Error| Error::invalid("node.pem", error.to_string());
     let provider = provider();
     let any = AnyKey(provider.signature_verification_algorithms);
@@ -298,7 +304,11 @@ pub async fn serve(listener: TcpListener, identity: &Identity, router: Router) -
         .with_client_cert_verifier(Arc::new(any))
         .with_single_cert(vec![identity.certificate.clone()], identity.key.clone_key())
         .map_err(failed)?;
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Serves other hosts for as long as the process lives.
+pub async fn serve(listener: TcpListener, acceptor: TlsAcceptor, router: Router) {
     let free = Arc::new(Semaphore::new(CONNECTIONS));
     while let Ok(place) = free.clone().acquire_owned().await {
         let accepted = listener.accept().await;
@@ -313,20 +323,35 @@ pub async fn serve(listener: TcpListener, identity: &Identity, router: Router) -
             drop(place);
         });
     }
-    Ok(())
 }
 
 async fn connection(acceptor: TlsAcceptor, stream: TcpStream, router: Router) {
     let Ok(Ok(stream)) = timeout(CONNECT, acceptor.accept(stream)).await else { return };
     let certificate = stream.get_ref().1.peer_certificates().and_then(<[_]>::first);
     let Some(certificate) = certificate else { return };
-    let router = router.layer(axum::Extension(Fingerprint(fingerprint(certificate))));
-    // Whoever hangs up has its reasons, and it is there that they are told.
-    _ = hyper::server::conn::http1::Builder::new()
+    let is_known = Arc::new(AtomicBool::new(false));
+    let shown = Shown { fingerprint: fingerprint(certificate), is_known: is_known.clone() };
+    let router = router.layer(axum::Extension(shown));
+    let serving = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(ANSWER)
-        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
-        .await;
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router));
+    let mut serving = std::pin::pin!(serving);
+    // Whoever hangs up has its reasons, and it is there that they are told.
+    let ended = timeout(STRANGER, &mut serving).await.is_ok();
+    if !ended && is_known.load(Ordering::Relaxed) {
+        _ = serving.await;
+    }
+}
+
+/// Tries again until it works.
+pub async fn listen_at_last(address: SocketAddr, first: Result<TcpListener>) -> TcpListener {
+    let mut tried = first;
+    while tried.is_err() {
+        tokio::time::sleep(CONNECT).await;
+        tried = listen(address).await;
+    }
+    tried.expect("the loop has ended")
 }
 
 pub async fn listen(address: SocketAddr) -> Result<TcpListener> {

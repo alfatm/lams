@@ -188,7 +188,8 @@ change is in it, written in the same transaction, numbered without gaps in the o
   project, and a peer brings neither bindings nor rights.
 - **One calls, both exchange.** A laptop needs no reachable address. **Cost:** the other host cannot start an exchange.
 - **What a peer sends passes the write gate** like an import. What is refused is listed, not dropped in silence. What
-  builds on it later comes with its whole history.
+  builds on it later comes with its whole history, unless that is some hundred long revisions: then the memory is listed as
+  refused, because one memory must not hold up all the others.
 - **Not over the links of T3 Code:** they are no contract for other programs, and would need its rights.
 
 ## The exchange runs beside the agents

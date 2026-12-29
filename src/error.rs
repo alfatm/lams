@@ -91,6 +91,8 @@ pub enum Error {
          pair` again"
     )]
     PeerUnknown,
+    #[error("the exchange is not complete: {}", failed.join("; "))]
+    SyncIncomplete { failed: Vec<String>, exchanged: Value },
     #[error("the pairing code is unknown, expired or used by another host; ask for a new one with `lams peer pair`")]
     PairingRefused,
     #[error(
@@ -173,6 +175,7 @@ impl Error {
             Self::PeerUnreachable { .. } => "peer_unreachable",
             Self::PeerRefused { .. } => "peer_refused",
             Self::PeerUnknown => "peer_unknown",
+            Self::SyncIncomplete { .. } => "sync_incomplete",
             Self::PairingRefused => "pairing_refused",
             Self::ProtocolMismatch { .. } => "protocol_mismatch",
             Self::AuditBroken(_) => "audit_broken",
@@ -194,6 +197,7 @@ impl Error {
                 error["expected_revisions"] = json!(expected);
                 error["current_revisions"] = json!(current);
             }
+            Self::SyncIncomplete { exchanged, .. } => error["exchanged"] = exchanged.clone(),
             Self::TopicTaken { id, current, .. } => {
                 error["id"] = json!(id);
                 error["current_revisions"] = json!(current);

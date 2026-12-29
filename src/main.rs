@@ -644,7 +644,7 @@ async fn run(cli: Cli) -> Result<Value> {
     }
 }
 
-/// One host out of reach does not keep the others waiting; the command fails if any did.
+/// With all of them at the same time, so that none waits for a silent one.
 async fn sync_now(store: &Store, only: Option<String>, full: bool) -> Result<Value> {
     let mut peers = store.peers_to_call().await?;
     peers.retain(|peer| only.as_ref().is_none_or(|only| peer.name == *only));
@@ -655,20 +655,25 @@ async fn sync_now(store: &Store, only: Option<String>, full: bool) -> Result<Val
         ));
     }
     let directory = config::directory()?;
+    let calls = peers.iter().map(|peer| sync::exchange(store, &directory, peer, full));
     let mut exchanged = serde_json::Map::new();
-    let mut failed = None;
-    for peer in peers {
-        match sync::exchange(store, &directory, &peer, full).await {
-            Ok(done) => _ = exchanged.insert(peer.name, json!(done)),
-            Err(error) => failed = failed.or(Some(error)),
+    let mut failed = Vec::new();
+    for (peer, result) in peers.iter().zip(futures_util::future::join_all(calls).await) {
+        match result {
+            Ok(done) => {
+                failed.extend(done.failed.iter().map(|reason| format!("{}: {reason}", peer.name)));
+                exchanged.insert(peer.name.clone(), json!(done));
+            }
+            Err(error) => failed.push(format!("{}: {error}", peer.name)),
         }
-    }
-    if let Some(error) = failed {
-        return Err(error);
     }
     // Without the model the search by words finds the new ones all the same.
     let meanings = store.reindex().await.ok();
-    Ok(json!({ "exchanged": exchanged, "meanings": meanings }))
+    if failed.is_empty() {
+        Ok(json!({ "exchanged": exchanged, "meanings": meanings }))
+    } else {
+        Err(Error::SyncIncomplete { failed, exchanged: exchanged.into() })
+    }
 }
 
 async fn save(store: &Store, directory: &Path, author: &str, args: SaveArgs) -> Result<Value> {

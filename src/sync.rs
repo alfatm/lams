@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -12,11 +13,11 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Router};
-use futures_util::future::join_all;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -24,7 +25,7 @@ use crate::access::{Area, Level, is_token};
 use crate::config::LazyStore;
 use crate::error::without_secrets;
 use crate::http::answer;
-use crate::peer::{self, BODY_MAX, Fingerprint, Identity, Line};
+use crate::peer::{self, BODY_MAX, Identity, Line, Shown};
 use crate::store::Store;
 use crate::store::sync::{Counts, Cursor, Page, Peer, Taken};
 use crate::{Error, Result};
@@ -67,10 +68,12 @@ struct Join {
 }
 
 /// What one exchange has moved.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Exchanged {
     pub received: Counts,
     pub sent: Counts,
+    /// Areas that did not get through. The others did.
+    pub failed: Vec<String>,
 }
 
 /// The code to hand to the other host: a secret for one use, and the key by which it recognizes this host.
@@ -98,7 +101,11 @@ pub async fn add(
 /// Exchanges everything both sides allow. With `anew` it compares all there is, also what was refused before.
 pub async fn exchange(owner: &Store, directory: &Path, peer: &Peer, anew: bool) -> Result<Exchanged> {
     let exchanged = try_exchange(owner, directory, peer, anew).await;
-    owner.note_exchange(peer.id, exchanged.as_ref().err()).await?;
+    let error = match &exchanged {
+        Ok(Exchanged { failed, .. }) => Some(failed.join("; ")).filter(|failed| !failed.is_empty()),
+        Err(error) => Some(error.to_string()),
+    };
+    owner.note_exchange(peer.id, error).await?;
     exchanged
 }
 
@@ -118,7 +125,11 @@ async fn try_exchange(owner: &Store, directory: &Path, peer: &Peer, anew: bool) 
         let wanted = store.may_write(area).await?;
         let from = if anew { Cursor::default() } else { store.read_until(area).await? };
         if wanted && from != end {
-            exchanged.received += carry(Side::There(&mut line), Side::Here(&store), area, from).await?.0;
+            let carried = carry(Side::There(&mut line), Side::Here(&store), area, from).await;
+            let carried = exchanged.only_this_area(area, carried)?;
+            if let Some((received, _)) = carried {
+                exchanged.received += received;
+            }
             moved = true;
         }
     }
@@ -128,9 +139,12 @@ async fn try_exchange(owner: &Store, directory: &Path, peer: &Peer, anew: bool) 
         let from = if anew { Cursor::default() } else { read };
         let news = from != store.last_change(area).await?;
         if offered && news {
-            let (sent, until) = carry(Side::Here(&store), Side::There(&mut line), area, from).await?;
-            exchanged.sent += sent;
-            store.note_given(area, until.seq).await?;
+            let carried = carry(Side::Here(&store), Side::There(&mut line), area, from).await;
+            let carried = exchanged.only_this_area(area, carried)?;
+            if let Some((sent, until)) = carried {
+                exchanged.sent += sent;
+                store.note_given(area, until.seq).await?;
+            }
         } else if offered {
             store.note_given(area, from.seq).await?;
         }
@@ -140,6 +154,20 @@ async fn try_exchange(owner: &Store, directory: &Path, peer: &Peer, anew: bool) 
         let _: Welcome = line.ask("/sync/hello", &hello().await?).await?;
     }
     Ok(exchanged)
+}
+
+impl Exchanged {
+    /// What is wrong with one area does not stop the others, but without a line or a database there is no going on.
+    fn only_this_area<T>(&mut self, area: Area, carried: Result<T>) -> Result<Option<T>> {
+        match carried {
+            Ok(carried) => Ok(Some(carried)),
+            Err(error @ (Error::PeerUnreachable { .. } | Error::DatabaseUnavailable(_))) => Err(error),
+            Err(error) => {
+                self.failed.push(format!("{}: {error}", String::from(area)));
+                Ok(None)
+            }
+        }
+    }
 }
 
 enum Side<'a> {
@@ -231,13 +259,14 @@ pub fn router(store: Arc<LazyStore>, arrived: Sender<()>) -> Router {
 /// Before the body is read: a stranger has nothing to send.
 async fn known(
     State(store): State<Arc<LazyStore>>,
-    Extension(Fingerprint(key)): Extension<Fingerprint>,
+    Extension(shown): Extension<Shown>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let peer = async { store.get().await?.clone().as_peer(&key).await };
+    let peer = async { store.get().await?.clone().as_peer(&shown.fingerprint).await };
     match peer.await {
         Ok(peer) => {
+            shown.is_known.store(true, Ordering::Relaxed);
             request.extensions_mut().insert(peer);
             next.run(request).await
         }
@@ -258,14 +287,10 @@ fn read_versioned<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
     read(body)
 }
 
-async fn join(
-    State(store): State<Arc<LazyStore>>,
-    Extension(Fingerprint(key)): Extension<Fingerprint>,
-    body: Bytes,
-) -> Response {
+async fn join(State(store): State<Arc<LazyStore>>, Extension(shown): Extension<Shown>, body: Bytes) -> Response {
     let joined = async {
         let asked: Join = read_versioned(&body)?;
-        store.get().await?.join(&asked.code, &key).await?;
+        store.get().await?.join(&asked.code, &shown.fingerprint).await?;
         Ok(json!({ "joined": true }))
     };
     answer(&joined.await)
@@ -315,27 +340,44 @@ async fn push(Extension(store): Extension<Store>, Extension(arrived): Extension<
 struct Turn {
     due: Instant,
     failures: u32,
+    /// The latest call. While it lasts there is no other, and a slow host does not keep the others waiting.
+    call: Option<AbortHandle>,
+}
+
+impl Turn {
+    fn has_come(&self) -> bool {
+        self.due <= Instant::now() && self.call.as_ref().is_none_or(AbortHandle::is_finished)
+    }
 }
 
 /// Calls every peer that has a URL, again and again, until nobody waits for what arrives.
 pub async fn keep_up(store: Arc<LazyStore>, directory: PathBuf, every: Duration, arrived: Sender<()>) {
     let mut turns: HashMap<Uuid, Turn> = HashMap::new();
+    let mut calls: JoinSet<(Uuid, Result<Exchanged>)> = JoinSet::new();
     let mut ticks = tokio::time::interval(every.min(Duration::from_secs(5)));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while !arrived.is_closed() {
         ticks.tick().await;
-        // Without the database there is nothing to exchange. The agents are told by their own calls.
-        let peers = async { store.get().await?.peers_to_call().await };
-        let (Ok(peers), Some(owner)) = (peers.await, store.get().await.ok()) else { continue };
-        turns.retain(|id, _| peers.iter().any(|peer| peer.id == *id));
-        let due = peers.iter().filter(|peer| turns.get(&peer.id).is_none_or(|turn| turn.due <= Instant::now()));
-        let calls = due.map(async |peer| (peer.id, exchange(owner, &directory, peer, false).await));
-        for (id, exchanged) in join_all(calls).await {
+        while let Some(ended) = calls.try_join_next() {
+            let Ok((id, exchanged)) = ended else { continue };
             if exchanged.as_ref().is_ok_and(|exchanged| exchanged.received.revisions > 0) {
                 _ = arrived.try_send(());
             }
-            let failures = if exchanged.is_ok() { 0 } else { turns.get(&id).map_or(0, |turn| turn.failures) + 1 };
-            turns.insert(id, Turn { due: Instant::now() + pause(every, failures), failures });
+            let Some(turn) = turns.get_mut(&id) else { continue };
+            let is_done = exchanged.is_ok_and(|exchanged| exchanged.failed.is_empty());
+            turn.failures = if is_done { 0 } else { turn.failures + 1 };
+            turn.due = Instant::now() + pause(every, turn.failures);
+        }
+        // Without the database there is nothing to exchange. The agents are told by their own calls.
+        let peers = async { store.get().await?.peers_to_call().await };
+        let (Ok(peers), Some(owner)) = (peers.await, store.get().await.ok()) else { continue };
+        for peer in peers {
+            let turn = turns.entry(peer.id).or_insert(Turn { due: Instant::now(), failures: 0, call: None });
+            if turn.has_come() {
+                let (owner, directory) = (owner.clone(), directory.clone());
+                let call = async move { (peer.id, exchange(&owner, &directory, &peer, false).await) };
+                turn.call = Some(calls.spawn(call));
+            }
         }
     }
 }

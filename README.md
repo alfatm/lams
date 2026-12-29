@@ -126,20 +126,20 @@ their memories equal in the background. Only one of them has to be reachable: th
 lams serve --peers 100.64.0.2:5444
 lams peer pair laptop --all                    # prints a code for one host, valid for ten minutes
 # On the other one
-lams peer add https://100.64.0.2:5444 --name nas --code <code> --all
+lams peer add https://100.64.0.2:5444 --name nas --all --code -    # reads the code from the standard input
 lams sync now                                  # the first exchange, at once
 lams serve                                     # goes on by itself, every 60 seconds
 ```
 
 | What | How |
 |---|---|
-| What is shared | what **both** sides name: `--project <id>`, `--global` or `--all`. More with `lams principal grant <peer>`. The project of a repository has the same id on every host, `lams project show` prints it |
+| What is shared | what **both** sides name: `--project <id>`, `--global` or `--all`. More with `lams principal grant <peer>`, less with `ungrant`. The project of a repository has the same id on every host, `lams project show` prints it |
 | One way only | `--level read` gives the other host ours and takes nothing from it |
 | What stays at home | memories of a single session, the quarantine, principals, tokens, the audit, bindings made by hand |
-| Without the network | nothing changes for the agents. The next exchange goes on where the last one stopped |
+| Without the network | nothing changes for the agents, also when `--peers` names an address that is not up yet. The next exchange goes on where the last one stopped |
 | Interval | `lams serve --sync-every <seconds>`. A host that does not answer is tried less often, at the latest every five minutes |
 | Shutting a host out | `lams principal revoke <peer>`, at once. What it has already got stays there |
-| A new key, or a revoked host back again | `lams peer pair` with the same name, then `peer add` |
+| A new key, or a revoked host back again | `lams peer pair` with the same name, then `peer add`. The old key and the old rights end with the first of them |
 | Versions | both need a `lams` that speaks the same version of the exchange; otherwise it stops with `protocol_mismatch` and loses nothing |
 
 A project that was bound by hand has to be bound on the other host too: `lams project bind --project <id>`.
@@ -150,8 +150,9 @@ A project that was bound by hand has to be bound on the other host too: `lams pr
 |---|---|
 | `conflicts` | written on both hosts at once: `lams revise` with every current revision |
 | `topics_with_several_memories` | both hosts have answered one question: revise one memory, forget the others |
-| `refused` | kept on the other host only, with the reason. `lams sync now --full` tries again |
+| `refused` | kept on the other host only, with the reason. `lams sync now --full` on the host that calls tries again. A secret in an old revision stays refused: save the memory anew there and forget the old one |
 | `quarantined` | wait in `lams quarantine list` |
+| `projects_without_directory` | nobody here has opened such a repository yet. One with a remote is found by itself, others need `project bind` |
 
 Forgetting reaches the other host with the next exchange, and a restored backup does not bring a text back once it has
 exchanged with a host that knows better. A host that is switched off or shut out keeps its copy: nobody can erase that
@@ -165,7 +166,7 @@ The key of a host is in `node.pem`. Do not copy it to another one.
 |---|---|
 | `config.json` | `{"database_url": "postgres://…"}`, used without `--database-url` and `LAMS_DATABASE_URL` |
 | `tokens/<name>` | the token of the principal that `--as <name>` stands for |
-| `node.pem` | the key by which other hosts know this one, made with the first pairing |
+| `node.pem` | the key by which other hosts know this one, made when it is first needed |
 
 Files that other users can read are refused (`chmod 600`). `LAMS_CONFIG_DIR` moves the directory.
 

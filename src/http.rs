@@ -66,11 +66,15 @@ pub async fn serve(address: SocketAddr, access: Access, syncing: Syncing) -> Res
     let (arrived, arrivals) = tokio::sync::mpsc::channel(1);
     let mut said = json!({ "listening": listener.local_addr().map_err(failed)? });
     if let Some(address) = syncing.listen {
-        let listener = peer::listen(address).await?;
-        let identity = Identity::of(&syncing.directory)?;
-        said["peers"] = json!(listener.local_addr().map_err(failed)?);
+        let acceptor = peer::acceptor(&Identity::of(&syncing.directory)?)?;
         let router = sync::router(store.clone(), arrived.clone());
-        tokio::spawn(async move { peer::serve(listener, &identity, router).await });
+        let listener = peer::listen(address).await;
+        match &listener {
+            Ok(listener) => said["peers"] = json!(listener.local_addr().map_err(failed)?),
+            // The private network may come up later. The agents of this host do not wait for it.
+            Err(error) => said["peers_error"] = json!(format!("{error}; it is tried again until it works")),
+        }
+        tokio::spawn(async move { peer::serve(peer::listen_at_last(address, listener).await, acceptor, router).await });
     }
     eprintln!("{said}");
     tokio::spawn(sync::keep_up(store.clone(), syncing.directory, syncing.every, arrived));

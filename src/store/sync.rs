@@ -12,7 +12,7 @@ use sqlx::PgTransaction;
 use uuid::Uuid;
 
 use super::audit::{Event, Stored, record, select_stored};
-use super::transfer::{Judge, Merged, add_project, gap, merge};
+use super::transfer::{Judge, Merged, add_project, gap, merge, one_merge_at_a_time};
 use super::{Store, project_by_id};
 use crate::access::{Area, Caller, Level, new_token, token_hash};
 use crate::archive::MemoryRecord;
@@ -21,6 +21,11 @@ use crate::{Error, Result, gate};
 
 /// Entries of the log in one page. With the largest texts that is some megabytes.
 const PAGE: i64 = 100;
+
+/// What the whole histories of one page may weigh, so that it is merged long before the other side stops waiting. Every
+/// revision counts a little extra, because writing it takes time however short it is.
+const HISTORIES_MAX: i64 = 8 * 1024 * 1024;
+const REVISION_EXTRA: i64 = 8 * 1024;
 
 const CODE_VALID: TimeDelta = TimeDelta::minutes(10);
 
@@ -42,7 +47,7 @@ pub struct Page {
     pub until: Cursor,
     /// Changes that come after this page.
     pub left: i64,
-    /// Memories that come with their whole history, and not only with what is new.
+    /// Memories that come with their whole history, as far as it can be sent at once, and not only with what is new.
     pub whole: BTreeSet<Uuid>,
     pub memories: Vec<MemoryRecord>,
 }
@@ -97,6 +102,8 @@ pub struct Status {
     /// Written apart on two hosts about one question: revise one, forget the others.
     pub topics_with_several_memories: Vec<SharedTopic>,
     pub quarantined: i64,
+    /// Hold memories, but no directory here has led to them yet.
+    pub projects_without_directory: Vec<Project>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,7 +111,7 @@ pub struct PeerStatus {
     pub name: String,
     /// None when the other host calls this one.
     pub url: Option<String>,
-    /// `waiting` until it has used its code.
+    /// `waiting` until it has used its code, `expired` when the code is too old for that.
     pub state: &'static str,
     /// When it last called here.
     pub last_contact_at: Option<DateTime<Utc>>,
@@ -120,6 +127,8 @@ pub struct PeerStatus {
 pub struct AreaStatus {
     pub area: Area,
     pub project: Option<String>,
+    /// Whether it still is, on this side.
+    pub shared: bool,
     /// How far its log was read, and how many of its changes were left then.
     pub read_seq: i64,
     pub to_get: i64,
@@ -174,7 +183,7 @@ fn project_id(area: Area) -> Option<Uuid> {
 
 impl Store {
     /// Makes the code with which one host can join under this name. For a peer that is known already it takes the
-    /// old key away, so this is also how a key is changed or a revoked host let in again.
+    /// old key and the old rights away, so this is also how a key is changed or a revoked host let in again.
     pub async fn invite(&self, name: &str, area: Area, level: Level) -> Result<String> {
         self.require_owner("peer_pair").await?;
         let code = new_token();
@@ -272,8 +281,7 @@ impl Store {
     }
 
     /// Notes how an exchange with the peer ended.
-    pub async fn note_exchange(&self, peer: Uuid, error: Option<&Error>) -> Result<()> {
-        let error = error.map(ToString::to_string);
+    pub async fn note_exchange(&self, peer: Uuid, error: Option<String>) -> Result<()> {
         sqlx::query(
             "UPDATE peer SET last_error = $2, last_sync_at = CASE WHEN $2::text IS NULL THEN now() ELSE last_sync_at END \
              WHERE principal_id = $1",
@@ -351,7 +359,7 @@ impl Store {
         if *after != Cursor::default() && hash.as_ref() != Some(&after.hash) {
             return Ok(None);
         }
-        let changes = sqlx::query_as::<_, (i64, String, Uuid, Option<Uuid>)>(select_changes!(
+        let mut changes = sqlx::query_as::<_, (i64, String, Uuid, Option<Uuid>)>(select_changes!(
             area,
             "seq, hash, memory_id, revision_id",
             "ORDER BY seq LIMIT $3"
@@ -361,17 +369,21 @@ impl Store {
         .bind(PAGE)
         .fetch_all(&mut *tx)
         .await?;
+        let changed: BTreeSet<Uuid> = changes.iter().map(|change| change.2).collect();
+        // Those of other pages are not sent, so their texts are not read either.
+        let mut whole: BTreeSet<Uuid> = whole.intersection(&changed).copied().collect();
+        let (sent_whole, fitting) = fit(&changes, &weights(&mut tx, &whole).await?);
+        changes.truncate(fitting);
+        let changed: BTreeSet<Uuid> = changes.iter().map(|change| change.2).collect();
+        whole.retain(|memory| changed.contains(memory));
         let until = changes.last().map_or_else(|| after.clone(), |last| Cursor { seq: last.0, hash: last.1.clone() });
         let left = count_changes(&mut tx, area, until.seq).await?;
         let project = match area {
             Area::Project(id) => project_by_id(&mut tx, id).await?,
             Area::All | Area::Global => None,
         };
-        let changed: BTreeSet<Uuid> = changes.iter().map(|change| change.2).collect();
-        // Those of other pages are not sent, so their texts are not read either.
-        let whole: BTreeSet<Uuid> = whole.intersection(&changed).copied().collect();
-        let revisions = changes.iter().filter(|change| !whole.contains(&change.2)).filter_map(|change| change.3);
-        let memories = records(&mut tx, &changed, &revisions.collect::<Vec<_>>(), &whole).await?;
+        let revisions = changes.iter().filter(|change| !sent_whole.contains(&change.2)).filter_map(|change| change.3);
+        let memories = records(&mut tx, &changed, &revisions.collect::<Vec<_>>(), &sent_whole).await?;
         tx.commit().await?;
         // It asks for what comes after the cursor, so it has everything before.
         self.note_given(area, after.seq).await?;
@@ -411,6 +423,7 @@ impl Store {
             return Err(Error::invalid("page", "it holds something of another area"));
         }
         let mut tx = self.pool.begin().await?;
+        one_merge_at_a_time(&mut tx).await?;
         self.require(&mut tx, area, Level::Write).await?;
         let read = lock_cursor(&mut tx, self.caller.id(), area).await?;
         // The beginning is always welcome: whoever starts there has found that our cursor means nothing to it.
@@ -419,15 +432,14 @@ impl Store {
         }
         let mut events = Vec::new();
         if let Some(project) = &page.project {
-            gate::check_name(&project.name)?;
-            add_project(&mut tx, project, &mut events).await?;
+            // A name is no reason to go without the memories.
+            let name =
+                gate::check_name(&project.name).map_or_else(|_| project.id.to_string(), |()| project.name.clone());
+            add_project(&mut tx, &Project { id: project.id, name }, &mut events).await?;
         }
-        // Two pages lock the memories in the same order.
-        let mut memories: Vec<&MemoryRecord> = page.memories.iter().collect();
-        memories.sort_by_key(|memory| memory.id);
         let mut counts = Counts::default();
         let mut wanted = BTreeSet::new();
-        for memory in memories {
+        for memory in &page.memories {
             let merged = merge(&mut tx, memory, "sync", Judge::Gate, &mut events).await?;
             let refused = match merged {
                 Merged::Added { revisions, .. } => {
@@ -451,7 +463,7 @@ impl Store {
                 Merged::Refused(error) => Some(error),
             };
             counts.refused += usize::from(refused.is_some());
-            note_refusal(&mut tx, self.caller.id(), memory.id, refused.as_ref()).await?;
+            note_refusal(&mut tx, self.caller.id(), memory, refused.as_ref()).await?;
         }
         if !wanted.is_empty() {
             tx.rollback().await?;
@@ -477,6 +489,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query_as::<_, PeerRow>(
             "SELECT a.id, a.name, a.revoked_at IS NOT NULL AS revoked, p.url, p.fingerprint IS NOT NULL AS joined, \
+             p.code_expires_at > now() AS invited, \
              p.last_contact_at, p.last_sync_at, p.last_error \
              FROM peer p JOIN principal a ON a.id = p.principal_id ORDER BY a.name",
         )
@@ -490,13 +503,14 @@ impl Store {
         let mut peers = Vec::new();
         for peer in rows {
             peers.push(PeerStatus {
-                areas: area_statuses(&mut tx, peer.id).await?,
+                areas: self.area_statuses(&mut tx, &peer).await?,
                 name: peer.name,
                 url: peer.url,
-                state: match (peer.revoked, peer.joined) {
-                    (true, _) => "revoked",
-                    (false, true) => "paired",
-                    (false, false) => "waiting",
+                state: match (peer.revoked, peer.joined, peer.invited) {
+                    (true, _, _) => "revoked",
+                    (false, true, _) => "paired",
+                    (false, false, Some(true)) => "waiting",
+                    (false, false, _) => "expired",
                 },
                 last_contact_at: peer.last_contact_at,
                 last_sync_at: peer.last_sync_at,
@@ -519,8 +533,66 @@ impl Store {
         .await?;
         let quarantined =
             sqlx::query_scalar("SELECT count(*) FROM quarantine WHERE record IS NOT NULL").fetch_one(&mut *tx).await?;
-        Ok(Status { peers, conflicts, topics_with_several_memories, quarantined })
+        let projects = sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT p.id, p.name FROM project p WHERE NOT EXISTS (SELECT 1 FROM project_alias a WHERE a.project_id = p.id) \
+             AND EXISTS (SELECT 1 FROM memory m WHERE m.project_id = p.id AND m.forgotten_at IS NULL) ORDER BY p.name, p.id",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let projects_without_directory = projects.into_iter().map(|(id, name)| Project { id, name }).collect();
+        Ok(Status { peers, conflicts, topics_with_several_memories, quarantined, projects_without_directory })
     }
+
+    async fn area_statuses(&self, tx: &mut PgTransaction<'_>, peer: &PeerRow) -> Result<Vec<AreaStatus>> {
+        let as_peer = self.clone().acting_as(Caller::Principal { id: peer.id, name: peer.name.clone() });
+        let rows = sqlx::query_as::<_, (String, i64, i64, i64)>(
+            "SELECT area, read_seq, read_left, given_seq FROM peer_cursor WHERE principal_id = $1 ORDER BY area",
+        )
+        .bind(peer.id)
+        .fetch_all(&mut **tx)
+        .await?;
+        let mut areas = Vec::new();
+        for (key, read_seq, to_get, given_seq) in rows {
+            let area = Area::try_from(key).map_err(|reason| Error::invalid("area", reason))?;
+            let project = match area {
+                Area::Project(id) => project_by_id(tx, id).await?.map(|project| project.name),
+                Area::All | Area::Global => None,
+            };
+            let shared = as_peer.is_allowed(tx, area, Level::Read).await?;
+            let to_give = count_changes(tx, area, given_seq).await?;
+            areas.push(AreaStatus { area, project, shared, read_seq, to_get, given_seq, to_give });
+        }
+        Ok(areas)
+    }
+}
+
+/// What the whole history of each memory weighs.
+async fn weights(tx: &mut PgTransaction<'_>, memories: &BTreeSet<Uuid>) -> Result<HashMap<Uuid, i64>> {
+    let weights = sqlx::query_as::<_, (Uuid, i64)>(
+        "SELECT memory_id, sum(octet_length(content) + $2)::int8 FROM revision WHERE memory_id = ANY($1) GROUP BY memory_id",
+    )
+    .bind(memories.iter().copied().collect::<Vec<_>>())
+    .bind(REVISION_EXTRA)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(weights.into_iter().collect())
+}
+
+/// Which histories go into the page, and how many of the changes. One that is too long for any page is left out, and the
+/// other side then refuses the memory by name; otherwise it would hold up everything after it for good.
+fn fit(changes: &[(i64, String, Uuid, Option<Uuid>)], weights: &HashMap<Uuid, i64>) -> (BTreeSet<Uuid>, usize) {
+    let mut left = HISTORIES_MAX;
+    let mut fitting = BTreeSet::new();
+    for (index, (_, _, memory, _)) in changes.iter().enumerate() {
+        let weight = weights.get(memory).copied().filter(|weight| *weight <= HISTORIES_MAX);
+        let Some(weight) = weight.filter(|_| !fitting.contains(memory)) else { continue };
+        if weight > left {
+            return (fitting, index);
+        }
+        left -= weight;
+        fitting.insert(*memory);
+    }
+    (fitting, changes.len())
 }
 
 #[derive(sqlx::FromRow)]
@@ -530,29 +602,10 @@ struct PeerRow {
     revoked: bool,
     url: Option<String>,
     joined: bool,
+    invited: Option<bool>,
     last_contact_at: Option<DateTime<Utc>>,
     last_sync_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
-}
-
-async fn area_statuses(tx: &mut PgTransaction<'_>, peer: Uuid) -> Result<Vec<AreaStatus>> {
-    let rows = sqlx::query_as::<_, (String, i64, i64, i64)>(
-        "SELECT area, read_seq, read_left, given_seq FROM peer_cursor WHERE principal_id = $1 ORDER BY area",
-    )
-    .bind(peer)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut areas = Vec::new();
-    for (key, read_seq, to_get, given_seq) in rows {
-        let area = Area::try_from(key).map_err(|reason| Error::invalid("area", reason))?;
-        let project = match area {
-            Area::Project(id) => project_by_id(tx, id).await?.map(|project| project.name),
-            Area::All | Area::Global => None,
-        };
-        let to_give = count_changes(tx, area, given_seq).await?;
-        areas.push(AreaStatus { area, project, read_seq, to_get, given_seq, to_give });
-    }
-    Ok(areas)
 }
 
 async fn count_changes(tx: &mut PgTransaction<'_>, area: Area, after: i64) -> Result<i64> {
@@ -564,7 +617,7 @@ async fn count_changes(tx: &mut PgTransaction<'_>, area: Area, after: i64) -> Re
     Ok(count)
 }
 
-/// The principal of a peer, made or found. Revoked before, it counts again: the owner has just said so.
+/// The principal of a peer, made or found, without any rights. Revoked before, it counts again: the owner has just said so.
 async fn enroll(tx: &mut PgTransaction<'_>, name: &str) -> Result<Uuid> {
     gate::check_name(name)?;
     let added = sqlx::query("INSERT INTO principal (id, name) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING")
@@ -584,6 +637,8 @@ async fn enroll(tx: &mut PgTransaction<'_>, name: &str) -> Result<Uuid> {
     if known.is_none() {
         return Err(Error::invalid("name", "a principal with this name exists, and it is not another host"));
     }
+    // What the owner names now is all the peer gets.
+    sqlx::query("DELETE FROM access_grant WHERE principal_id = $1").bind(id).execute(&mut **tx).await?;
     sqlx::query("UPDATE principal SET revoked_at = NULL WHERE id = $1").bind(id).execute(&mut **tx).await?;
     Ok(id)
 }
@@ -624,26 +679,52 @@ async fn lock_cursor(tx: &mut PgTransaction<'_>, peer: Option<Uuid>, area: Area)
     Ok(cursor)
 }
 
-/// The latest word on the memory counts.
+/// What was refused stays on the list until it is here, whatever else comes about the memory meanwhile.
 async fn note_refusal(
     tx: &mut PgTransaction<'_>,
     peer: Option<Uuid>,
-    memory: Uuid,
+    memory: &MemoryRecord,
     refused: Option<&Error>,
 ) -> Result<()> {
-    sqlx::query("DELETE FROM peer_refusal WHERE principal_id = $1 AND memory_id = $2")
-        .bind(peer)
-        .bind(memory)
-        .execute(&mut **tx)
+    let before = sqlx::query_scalar::<_, Vec<Uuid>>(
+        "SELECT revisions FROM peer_refusal WHERE principal_id = $1 AND memory_id = $2",
+    )
+    .bind(peer)
+    .bind(memory.id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if before.is_none() && refused.is_none() {
+        return Ok(());
+    }
+    let mut missing: BTreeSet<Uuid> = before.into_iter().flatten().collect();
+    if refused.is_some() {
+        missing.extend(memory.revisions.iter().map(|revision| revision.revision));
+    }
+    let missing: Vec<Uuid> = missing.into_iter().collect();
+    let here = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM revision WHERE id = ANY($1)")
+        .bind(&missing)
+        .fetch_one(&mut **tx)
         .await?;
+    let settled = refused.is_none() && usize::try_from(here).is_ok_and(|here| here == missing.len());
+    if settled {
+        sqlx::query("DELETE FROM peer_refusal WHERE principal_id = $1 AND memory_id = $2")
+            .bind(peer)
+            .bind(memory.id)
+            .execute(&mut **tx)
+            .await?;
+    }
     let Some(error) = refused else { return Ok(()) };
-    sqlx::query("INSERT INTO peer_refusal (principal_id, memory_id, code, message) VALUES ($1, $2, $3, $4)")
-        .bind(peer)
-        .bind(memory)
-        .bind(error.code())
-        .bind(error.to_string())
-        .execute(&mut **tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO peer_refusal (principal_id, memory_id, revisions, code, message) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (principal_id, memory_id) DO UPDATE SET revisions = $3, code = $4, message = $5, at = now()",
+    )
+    .bind(peer)
+    .bind(memory.id)
+    .bind(&missing)
+    .bind(error.code())
+    .bind(error.to_string())
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 

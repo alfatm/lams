@@ -123,6 +123,7 @@ impl Store {
     pub async fn import(&self, archive: &Archive, trial: bool) -> Result<Imported> {
         self.require_owner("import").await?;
         let mut tx = self.pool.begin().await?;
+        one_merge_at_a_time(&mut tx).await?;
         let mut done = Imported::default();
         // Written at the end: the log must be locked last.
         let mut events = Vec::new();
@@ -197,6 +198,14 @@ async fn merge_project(
     if !bound {
         done.unbound.push(project);
     }
+    Ok(())
+}
+
+/// Until the transaction ends. A memory that is not here yet has no row to lock, and of two merges one may bring its
+/// text and the other its tombstone.
+pub(super) async fn one_merge_at_a_time(tx: &mut PgTransaction<'_>) -> Result<()> {
+    const KEY: i64 = 0x6c61_6d73_6d65_7267;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(KEY).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -284,7 +293,10 @@ pub(super) async fn merge(
 }
 
 pub(super) fn gap() -> Error {
-    Error::invalid("record", "its history has a gap")
+    Error::invalid(
+        "record",
+        "it builds on a revision that is not here, because that one was refused or its history is too long to bring",
+    )
 }
 
 fn refuse(error: Error, about: Event, events: &mut Vec<Event>) -> Merged {

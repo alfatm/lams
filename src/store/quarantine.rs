@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::Store;
 use super::audit::Event;
-use super::transfer::{Judge, Merged, gap, merge};
+use super::transfer::{Judge, Merged, gap, merge, one_merge_at_a_time};
 use crate::archive::MemoryRecord;
 use crate::memory::Revision;
 use crate::{Error, Result};
@@ -108,6 +108,7 @@ impl Store {
     pub async fn accept(&self, id: Uuid, rewording: Option<Rewording>) -> Result<Uuid> {
         self.require_owner("accept").await?;
         let mut tx = self.pool.begin().await?;
+        one_merge_at_a_time(&mut tx).await?;
         let record = held_record(&mut tx, id).await?;
         let (record, judge) = match rewording {
             None => (record, Judge::Owner),

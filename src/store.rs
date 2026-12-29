@@ -549,10 +549,11 @@ async fn require_free_topic(tx: &mut PgTransaction<'_>, home: &Home, topic: Opti
     Err(Error::TopicTaken { topic: topic.into(), id, current })
 }
 
-/// Leaves the tombstone. What waits in the quarantine about this memory goes too.
+/// Leaves the tombstone. What waits in the quarantine about this memory goes too, and what was refused is settled.
 async fn erase(tx: &mut PgTransaction<'_>, memory: Uuid, at: DateTime<Utc>) -> Result<()> {
     sqlx::query("DELETE FROM revision WHERE memory_id = $1").bind(memory).execute(&mut **tx).await?;
     sqlx::query("UPDATE quarantine SET record = NULL WHERE memory_id = $1").bind(memory).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM peer_refusal WHERE memory_id = $1").bind(memory).execute(&mut **tx).await?;
     sqlx::query("UPDATE memory SET forgotten_at = $2 WHERE id = $1").bind(memory).bind(at).execute(&mut **tx).await?;
     Ok(())
 }
