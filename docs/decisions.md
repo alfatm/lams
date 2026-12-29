@@ -250,6 +250,11 @@ install, and a server that quietly started afresh would hide the loss.
 `lams up` calls it the first time only when there is neither a configured address nor a volume. One without the other is an
 error: a volume whose password is lost holds memories, and an address without its volume had some.
 
+## A released schema does not change
+
+From 0.1.0 on there are databases in the field. A migration that a release has shipped stays as it is, and each change
+of the schema is a new one. A database whose migrations differ from those of the program is refused.
+
 ## A backup counts only after it was restored
 
 `lams backup` loads each new file into a database of its own and compares it with the log as it was before the dump. Only

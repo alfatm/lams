@@ -1,8 +1,8 @@
 [package]
 name = "lams"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
-description = "LAMS: Local-first Agent Memory Server (name reserved, work in progress)"
+description = "Local-first Agent Memory Server: what coding agents learn about a project, kept on your own machine"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/alfatm/lams"
 readme = "README.md"

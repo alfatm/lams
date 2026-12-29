@@ -2,7 +2,7 @@
 
 Local-first Agent Memory Server: what coding agents learn about a project, kept on your own machine.
 
-Work in progress. Agents reach it over MCP, programs over HTTP, and you by the command line. Hosts exchange their
+Agents reach it over MCP, programs over HTTP, and you by the command line. Hosts exchange their
 memories directly, without a server in the middle. **Do not store secrets in it**: the filter knows common shapes only.
 
 ## Install
@@ -10,12 +10,18 @@ memories directly, without a server in the middle. **Do not store secrets in it*
 Needs Linux, Docker with Compose, and Git. Memories live in [pgrust](https://github.com/malisper/pgrust), a separate
 AGPL-3.0 program that its authors do not call production-ready yet: keep backups.
 
+Take the archive for your machine and its `.sha256` from the [releases](https://github.com/alfatm/lams/releases), for
+x86_64 or aarch64 with glibc 2.28 or newer:
+
 ```sh
-cargo install --path . --locked
+sha256sum -c lams-*.tar.gz.sha256
+tar xzf lams-*.tar.gz && install -D -t ~/.local/bin lams-*/lams
 lams up                         # starts the database and prepares it
 lams model install              # optional, about 130 MB: finds by meaning, not only by words
 lams doctor                     # what is missing, and what to do about it
 ```
+
+From the sources it is `cargo install --path . --locked`, with the compiler that `.github/workflows/ci.yml` names.
 
 `lams up` makes a password, keeps it in `~/.config/lams/config.json`, and starts pgrust on `127.0.0.1:5442` (`--port`).
 The memories are in the volume `lams_data`. It is safe to repeat, also after a first start that did not get through, and
@@ -61,7 +67,7 @@ To keep `lams serve` running, for HTTP or for the exchange with other hosts, `~/
 
 ```ini
 [Service]
-ExecStart=%h/.cargo/bin/lams serve
+ExecStart=%h/.local/bin/lams serve
 Restart=always
 RestartSec=5
 
@@ -91,7 +97,7 @@ lams restore <file>
 | Cut short in the middle | every command answers `database_missing` and names the database that has everything, and how to bring it back. Nothing is lost |
 | Old files | nothing deletes them, and a memory that you forget stays in the older ones |
 
-For one every day: `0 13 * * * $HOME/.cargo/bin/lams backup` in `crontab -e`. `lams doctor` warns when the newest is older than a week.
+For one every day: `0 13 * * * $HOME/.local/bin/lams backup` in `crontab -e`. `lams doctor` warns when the newest is older than a week.
 
 ### Upgrades
 
