@@ -3,6 +3,7 @@
 #   third-party.sh <target>
 # shellcheck disable=SC2016 # the backticks are Markdown
 set -euo pipefail
+export LC_ALL=C # the order of a sorted list
 cd "$(dirname "$0")/.."
 packages=$(cargo tree --locked -e normal --target "$1" --prefix none --format '{p}' | awk '{print $1, substr($2, 2)}' | sort -u)
 metadata=$(cargo metadata --locked --format-version 1)

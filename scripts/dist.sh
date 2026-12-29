@@ -3,6 +3,7 @@
 #   dist.sh [target]
 # Needs cargo-zigbuild and zig: they build against an old glibc, so that one binary runs on every current Linux.
 set -euo pipefail
+export LC_ALL=C # the order of a sorted list
 cd "$(dirname "$0")/.."
 target=${1:-x86_64-unknown-linux-gnu} 
 glibc=2.28 # of Debian 10 and RHEL 8
@@ -14,6 +15,8 @@ cargo fetch --locked --target "$target"
 sysroot=$(rustc --print sysroot)
 places=("$home=/cargo" "$PWD=/lams" "$sysroot=/rust")
 for registry in "$home"/registry/src/*/; do places+=("${registry%/}=/crates"); done
+# Where the sources of the standard library are installed, their paths are other ones than where they are not.
+places+=("$sysroot/lib/rustlib/src/rust=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')")
 export RUSTFLAGS="${places[*]/#/--remap-path-prefix=}" CFLAGS="${places[*]/#/-ffile-prefix-map=}"
 export CXXFLAGS=$CFLAGS
 cargo zigbuild --release --locked --target "$target.$glibc" --target-dir target/dist/build
