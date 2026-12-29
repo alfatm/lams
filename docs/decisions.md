@@ -262,11 +262,15 @@ then the file gets its name.
 The file is loaded and checked beside the present database; then the two change names. The replaced one stays until the
 owner drops it.
 
-- **Removals are repeated.** What was forgotten or revoked since the backup is so again. Otherwise the way back from a
-  broken disk would also bring back a secret, or let in a lost laptop.
+- **Removals are repeated.** What was forgotten since the backup is so again. Otherwise the way back from a broken disk
+  would also bring back a secret.
+- **Who may do what is not restored at all.** Tokens, rights and the keys of other hosts are taken from the present
+  database. A backup of them could only let somebody in who was shut out since, or shut out somebody who was let in.
 - **Edits are not.** Whoever restores wants the state of the backup, and `replaced` has the rest.
-- **When the present database cannot be read** the restore goes on without this and says so. Unreadable data is the main
-  reason to restore.
+- **What the present database cannot tell** is named in the answer, and the restore goes on. Unreadable data is the main
+  reason to restore. Tombstones and rights are read on their own, so a damaged text does not hide them.
+- **After a restore that was cut short** there is no database under the usual name, on purpose: a second restore would find
+  nothing to learn the removals from. The error names the one that has everything.
 - **Limit:** the replaced database still holds texts forgotten after the restore.
 
 ## A full disk stops the database

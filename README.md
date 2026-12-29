@@ -18,13 +18,14 @@ lams doctor                     # what is missing, and what to do about it
 ```
 
 `lams up` makes a password, keeps it in `~/.config/lams/config.json`, and starts pgrust on `127.0.0.1:5442` (`--port`). The
-memories are in the volume `lams_data`. It is safe to repeat, and never fills an empty database in the place of a known one.
+memories are in the volume `lams_data`. It is safe to repeat, also after a first start that did not get through, and never fills an empty database in the place of a
+known one.
 
 The model ([bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5), MIT) runs on the CPU and sends nothing
 anywhere. Its files are pinned by checksum. Memories saved before get their meanings from `lams reindex`.
 
 If `lams` ever answers `not_initialized` on a machine that had memories, do not run `init`: the database is running on
-another data volume.
+another data volume, or the volume is lost. In the second case `lams restore <file>` brings the last backup back.
 
 <details><summary>On a host without network</summary>
 
@@ -83,8 +84,11 @@ lams restore <file>
 | In the file | everything in the database, in plain form: memories with their history, principals, peers, the audit |
 | Not in the file | `~/.config/lams`: the password, the tokens, and the key of this host. Copy it too, or make new ones and pair again |
 | Restoring | agents are cut off for a moment. A file that is damaged or does not fit changes nothing |
-| Forgotten and revoked since the backup | stays so. Only when the present database can no longer be read there is nothing to learn it from; `again` is `null` then: look at `lams principal list` |
-| The database from before | stays beside as `replaced`, with everything in it, until you drop it: `docker exec lams-pgrust-1 dropdb -U lams <name>` |
+| Forgotten since the backup | stays forgotten |
+| Tokens, rights, other hosts | stay as they are now. Nobody gets back in with an old token, key or right |
+| `not_repeated` | what of these two the present database could not tell, because it is damaged or gone. As much as the backup knew is back then: look at `lams principal list` |
+| The database from before | stays beside as `replaced`, with every text in it, until you drop it: `docker exec lams-pgrust-1 dropdb -U lams <name>` |
+| Cut short in the middle | every command answers `database_missing` and names the database that has everything, and how to bring it back. Nothing is lost |
 | Old files | nothing deletes them, and a memory that you forget stays in the older ones |
 
 For one every day: `0 13 * * * $HOME/.cargo/bin/lams backup` in `crontab -e`. `lams doctor` warns when the newest is older than a week.
@@ -92,8 +96,9 @@ For one every day: `0 13 * * * $HOME/.cargo/bin/lams backup` in `crontab -e`. `l
 ### Upgrades
 
 Install the new `lams`, stop what runs the old one, then `lams up`. When the image of pgrust or the schema is another one, it makes a
-backup first and names the file. To go back, install the old `lams`, run `lams restore <file>`, then `lams up`. What was
-written in between is then in the `replaced` database only, and what was forgotten or revoked in between has to be so again.
+backup first and names the file. If you have removed the container before, it cannot see that the image is another one: run
+`lams backup` yourself then. To go back, install the old `lams`, run `lams restore <file>`, then `lams up`. What was
+written in between is then in the `replaced` database only; look at `not_repeated` too.
 
 ## Use
 

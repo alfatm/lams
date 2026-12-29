@@ -13,7 +13,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnectOptions;
 
 async fn databases(options: &PgConnectOptions) -> Vec<String> {
-    let names = "SELECT datname FROM pg_database WHERE datname LIKE 'lams%' ORDER BY datname";
+    let names = "SELECT datname FROM pg_database WHERE datname LIKE 't\\_%' ORDER BY datname";
     sqlx::query_scalar(names).fetch_all(&mut sql(options).await).await.unwrap()
 }
 
@@ -41,8 +41,7 @@ async fn a_restored_backup_has_everything_but_what_was_forgotten_and_revoked_sin
     let later = save("Later").await;
     // The connections of the agents stay open meanwhile.
     let restored = restore(&container, &options, &file).await.unwrap();
-    let again = restored.again.unwrap();
-    assert_eq!((again.forgotten, again.revoked), (1, vec!["stolen".to_owned()]));
+    assert_eq!((restored.forgotten, restored.not_repeated), (1, vec![]));
 
     let now = Store::open(options.clone()).await.unwrap();
     assert_eq!(now.get(kept.id).await.unwrap().current[0].title, "Kept");
@@ -54,6 +53,88 @@ async fn a_restored_backup_has_everything_but_what_was_forgotten_and_revoked_sin
     // The former one is still there.
     let former = Store::open(options.clone().database(&restored.replaced.unwrap())).await.unwrap();
     assert_eq!(former.get(kept.id).await.unwrap().current[0].revision, revised.revision);
+}
+
+/// Also when the texts of the present database can no longer be read, which is a reason to restore.
+#[tokio::test]
+async fn rights_and_removals_stay_as_they_were_before_the_restore() {
+    let (options, store) = database().await;
+    let container = Container::find().unwrap();
+    let token = |name: &str| format!("lams_{}", name.repeat(43)[..43].to_owned());
+    store.enroll("a", &token("a"), Some((Area::All, Level::Write))).await.unwrap();
+    store.add_peer("laptop", "https://192.0.2.1:5444", "stolen", Area::All, Level::Write).await.unwrap();
+    let doomed = store.save(&nowhere(), &Scope::Global, &draft("Doomed")).await.unwrap();
+    for title in ["Лампа", "Фонарь"] {
+        let (_, there) = database().await;
+        there.save(&nowhere(), &Scope::Global, &draft("Lantern")).await.unwrap();
+        let mut archive = there.export().await.unwrap();
+        archive.memories[0].revisions[0].title = title.repeat(3);
+        assert_eq!(store.import(&archive, false).await.unwrap().quarantined, 1);
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("lams.dump");
+    backup(&container, &options, Some(file.clone())).await.unwrap();
+
+    store.grant("a", Area::All, None).await.unwrap();
+    store.grant("a", Area::Global, Some(Level::Read)).await.unwrap();
+    store.enroll("b", &token("b"), Some((Area::Global, Level::Read))).await.unwrap();
+    let code = store.invite("laptop", Area::Global, Level::Read).await.unwrap();
+    store.join(&code, "its new key").await.unwrap();
+    store.forget(doomed.id, &[doomed.revision]).await.unwrap();
+    let waiting = store.quarantined().await.unwrap();
+    store.drop_held(waiting[0].id).await.unwrap();
+    store.accept(waiting[1].id, None).await.unwrap();
+    sqlx::query("UPDATE revision SET source = '[]'").execute(&mut sql(&options).await).await.unwrap();
+
+    let restored = restore(&container, &options, &file).await.unwrap();
+    assert_eq!((restored.forgotten, restored.not_repeated), (1, vec![]));
+    let now = Store::open(options.clone()).await.unwrap();
+    let grants: Vec<(String, String, String)> = now
+        .principals()
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|known| known.grants.into_iter().map(move |grant| (known.name.clone(), grant.area, grant.level)))
+        .collect();
+    let read = |name: &str| (name.to_owned(), "global".to_owned(), "read".to_owned());
+    assert_eq!(grants, [read("a"), read("b"), read("laptop")]);
+    Store::open(options.clone()).await.unwrap().sign_in(&token("b")).await.unwrap();
+    Store::open(options.clone()).await.unwrap().as_peer("its new key").await.unwrap();
+    let stolen = Store::open(options.clone()).await.unwrap().as_peer("stolen").await;
+    assert_eq!(stolen.unwrap_err().code(), "peer_unknown");
+    // The accepted one waits again: its memory is not in the backup. The dropped one is erased.
+    let again = now.quarantined().await.unwrap();
+    assert_eq!(again.iter().map(|held| held.id).collect::<Vec<_>>(), [waiting[1].id]);
+}
+
+#[tokio::test]
+async fn a_restore_that_was_cut_short_is_not_taken_for_an_empty_start() {
+    let (options, store) = database().await;
+    let container = Container::find().unwrap();
+    let doomed = store.save(&nowhere(), &Scope::Global, &draft("Doomed")).await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("lams.dump");
+    backup(&container, &options, Some(file.clone())).await.unwrap();
+    store.forget(doomed.id, &[doomed.revision]).await.unwrap();
+    drop(store);
+    let name = options.get_database().unwrap().to_owned();
+    let left = format!("{name}_replaced_270101000000_abcd");
+    let mut beside = sql(&options.clone().database("postgres")).await;
+    let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1";
+    sqlx::query(end).bind(&name).execute(&mut beside).await.unwrap();
+    let rename = |from: &str, to: &str| sqlx::AssertSqlSafe(format!("ALTER DATABASE {from} RENAME TO {to}"));
+    sqlx::query(rename(&name, &left)).execute(&mut beside).await.unwrap();
+
+    let refused = restore(&container, &options, &file).await.unwrap_err();
+    assert!(refused.code() == "database_missing" && refused.to_string().contains(&left), "{refused}");
+    assert_eq!(Store::open(options.clone()).await.unwrap_err().code(), "database_missing");
+    sqlx::query(rename(&left, &name)).execute(&mut beside).await.unwrap();
+
+    let (one, other) = tokio::join!(restore(&container, &options, &file), restore(&container, &options, &file));
+    let (done, refused) = if one.is_ok() { (one, other) } else { (other, one) };
+    assert_eq!((done.unwrap().forgotten, refused.unwrap_err().code()), (1, "busy"));
+    let left = databases(&options).await.into_iter().filter(|other| other.starts_with(&format!("{name}_")));
+    assert_eq!(left.count(), 1);
 }
 
 #[tokio::test]

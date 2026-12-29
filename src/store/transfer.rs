@@ -6,7 +6,7 @@ use chrono::{DateTime, Datelike, SubsecRound, Utc};
 use clap::ValueEnum;
 use futures_util::TryStreamExt;
 use serde::Serialize;
-use sqlx::PgTransaction;
+use sqlx::{PgConnection, PgTransaction};
 use uuid::Uuid;
 
 use super::audit::{Event, Stored, digest, select_stored};
@@ -77,18 +77,7 @@ impl Store {
         self.require_owner("export").await?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await?;
-        let rows = sqlx::query_as::<_, (Uuid, String, Option<String>)>(
-            "SELECT p.id, p.name, a.key FROM project p \
-             LEFT JOIN project_alias a ON a.project_id = p.id AND a.kind = 'remote'",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut projects = BTreeMap::new();
-        for (id, name, remote) in rows {
-            let project = projects.entry(id).or_insert(ProjectRecord { id, name, remotes: Vec::new() });
-            project.remotes.extend(remote);
-        }
-        projects.values_mut().for_each(|project| project.remotes.sort_unstable());
+        let projects = project_records(&mut tx).await?;
         type Row = (Uuid, Option<Uuid>, String, Option<String>, DateTime<Utc>, Option<DateTime<Utc>>);
         let rows =
             sqlx::query_as::<_, Row>("SELECT id, project_id, scope, scope_key, created_at, forgotten_at FROM memory")
@@ -115,7 +104,7 @@ impl Store {
         }
         drop(rows);
         memories.values_mut().for_each(|memory| memory.revisions.sort_by_key(|revision| revision.revision));
-        Ok(Archive { projects: projects.into_values().collect(), memories: memories.into_values().collect() })
+        Ok(Archive { projects, memories: memories.into_values().collect() })
     }
 
     /// Adds what is not here yet; all of it or, after an error, nothing. Doing it again changes nothing.
@@ -161,6 +150,23 @@ impl Imported {
     fn refuse(&mut self, id: Uuid, error: &Error) {
         self.refused.push(Refusal { id, code: error.code(), message: error.to_string() });
     }
+}
+
+/// With the remotes that lead to them.
+pub(super) async fn project_records(connection: &mut PgConnection) -> Result<Vec<ProjectRecord>> {
+    let rows = sqlx::query_as::<_, (Uuid, String, Option<String>)>(
+        "SELECT p.id, p.name, a.key FROM project p \
+         LEFT JOIN project_alias a ON a.project_id = p.id AND a.kind = 'remote'",
+    )
+    .fetch_all(connection)
+    .await?;
+    let mut projects = BTreeMap::new();
+    for (id, name, remote) in rows {
+        let project = projects.entry(id).or_insert(ProjectRecord { id, name, remotes: Vec::new() });
+        project.remotes.extend(remote);
+    }
+    projects.values_mut().for_each(|project| project.remotes.sort_unstable());
+    Ok(projects.into_values().collect())
 }
 
 async fn merge_project(

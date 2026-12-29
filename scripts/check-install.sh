@@ -27,8 +27,17 @@ get() { # <jq filter> <lams arguments...>
 }
 expect() { if [ "$1" != "$2" ]; then echo "expected '$2', got '$1'" >&2; exit 1; fi; }
 
-step "first start"
-expect "$(get .data.initialized up --port "$port")" true
+step "a first start that is cut short, and then goes on"
+mkdir "$home/bin"
+cat >"$home/bin/docker" <<END
+#!/bin/sh
+case " \$* " in *" up "*) exit 1;; esac
+exec $(command -v docker) "\$@"
+END
+chmod +x "$home/bin/docker"
+if PATH=$home/bin:$PATH "$lams" up --port "$port" >/dev/null; then echo "it did not fail" >&2; exit 1; fi
+if "$lams" search keyring >/dev/null; then echo "it answers without a database" >&2; exit 1; fi
+expect "$(get .data.initialized up)" true
 git init -q "$home/api"; git -C "$home/api" remote add origin git@github.com:acme/api.git
 cd "$home/api"
 

@@ -20,9 +20,10 @@ use crate::project::{self, Place, Project};
 use crate::{Error, Result, gate, words};
 
 pub mod audit;
-mod databases;
+pub(crate) mod databases;
 pub mod principals;
 pub mod quarantine;
+pub(crate) mod removals;
 pub mod search;
 pub mod sync;
 pub mod transfer;
@@ -719,7 +720,13 @@ async fn connect(options: &PgConnectOptions) -> Result<PgConnection> {
     })
     .await
     .map_err(|_| Error::DatabaseUnavailable(format!("no answer in {} seconds", CONNECT_TIMEOUT.as_secs())))?;
-    let (connection, version) = answer.map_err(|error| Error::DatabaseUnavailable(error.to_string()))?;
+    let (connection, version) = match answer {
+        Ok(answer) => answer,
+        Err(error) if error.as_database_error().and_then(|error| error.code()).is_some_and(|code| code == "3D000") => {
+            return Err(Box::pin(databases::missing(options)).await);
+        }
+        Err(error) => return Err(Error::DatabaseUnavailable(error.to_string())),
+    };
     if !version.contains("pgrust") {
         return Err(Error::WrongServer(version));
     }

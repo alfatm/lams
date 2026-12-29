@@ -7,8 +7,12 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 use super::audit::Verified;
 use super::{Store, connect};
-use crate::operate::backup::Again;
 use crate::{Error, Result};
+
+/// What the name of the database goes on with, for those that a backup and a restore make beside it.
+pub(crate) const REPLACED: &str = "_replaced_";
+pub(crate) const RESTORED: &str = "_restored_";
+pub(crate) const CHECKED: &str = "_check_";
 
 fn name(options: &PgConnectOptions) -> &str {
     options.get_database().unwrap_or_else(|| options.get_username())
@@ -32,7 +36,53 @@ async fn exists(connection: &mut PgConnection, options: &PgConnectOptions) -> Re
     Ok(exists)
 }
 
+/// Those of `kinds` that are there, the newest last.
+async fn remains(
+    connection: &mut PgConnection,
+    options: &PgConnectOptions,
+    kinds: &[&'static str],
+) -> Result<Vec<String>> {
+    let prefixes: Vec<String> = kinds.iter().map(|kind| format!("{}{kind}", name(options))).collect();
+    let found = sqlx::query_scalar(
+        "SELECT datname::text FROM pg_database WHERE EXISTS \
+         (SELECT 1 FROM unnest($1::text[]) prefix WHERE starts_with(datname::text, prefix)) ORDER BY datname",
+    )
+    .bind(prefixes)
+    .fetch_all(connection)
+    .await?;
+    Ok(found)
+}
+
+/// Why there is no database: a restore that was cut short leaves it under another name.
+pub(super) async fn missing(options: &PgConnectOptions) -> Error {
+    let left = async { remains(&mut beside(options).await?, options, &[REPLACED]).await };
+    let left = left.await.ok().and_then(|mut left| left.pop());
+    Error::DatabaseMissing { name: name(options).into(), left }
+}
+
+/// Lets go of the database when it is dropped with its connection.
+#[derive(Debug)]
+pub(crate) struct Restoring(#[allow(dead_code, reason = "the lock lives as long as the connection")] PgConnection);
+
 impl Store {
+    /// Two restores at once would each take the other's database for the one to replace.
+    pub(crate) async fn restoring(options: &PgConnectOptions) -> Result<Restoring> {
+        let mut connection = beside(options).await?;
+        let alone = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
+            .bind(format!("restore {}", name(options)))
+            .fetch_one(&mut connection)
+            .await?;
+        if alone { Ok(Restoring(connection)) } else { Err(Error::Busy) }
+    }
+
+    /// Databases that a backup or a restore has left beside this one.
+    pub async fn left_beside(options: &PgConnectOptions) -> Result<Vec<String>> {
+        let mut connection = beside(options).await?;
+        let left = remains(&mut connection, options, &[REPLACED, RESTORED, CHECKED]).await?;
+        connection.close().await?;
+        Ok(left)
+    }
+
     /// Whether the server answers, whatever is in the database.
     pub async fn reach(options: &PgConnectOptions) -> Result<()> {
         connect(options).await?.close().await?;
@@ -101,29 +151,6 @@ impl Store {
         renamed?;
         connection.close().await?;
         Ok(true)
-    }
-
-    /// Forgets and revokes in `new` whatever `old` has forgotten and revoked.
-    pub(crate) async fn repeat_removals(old: &PgConnectOptions, new: &PgConnectOptions) -> Result<Again> {
-        let (old, new) = (Self::open(old.clone()).await?, Self::open(new.clone()).await?);
-        let repeated = async {
-            let mut archive = old.export().await?;
-            archive.memories.retain(|memory| memory.forgotten_at.is_some());
-            let forgotten = new.import(&archive, false).await?.forgotten;
-            let kept = new.principals().await?;
-            let mut revoked = Vec::new();
-            for principal in old.principals().await?.into_iter().filter(|principal| principal.revoked) {
-                if kept.iter().any(|kept| kept.name == principal.name && !kept.revoked) {
-                    new.revoke(&principal.name).await?;
-                    revoked.push(principal.name);
-                }
-            }
-            Ok(Again { forgotten, revoked })
-        };
-        let repeated = repeated.await;
-        old.pool.close().await;
-        new.pool.close().await;
-        repeated
     }
 
     /// Revisions that the search by meaning does not find yet.

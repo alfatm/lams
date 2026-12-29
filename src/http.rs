@@ -172,7 +172,9 @@ fn status(error: &Error) -> StatusCode {
         | Error::InjectionFound { .. }
         | Error::Invalid { .. }
         | Error::RepositoryUnreadable { .. } => StatusCode::BAD_REQUEST,
-        Error::DatabaseUnavailable(_) | Error::NotInitialized | Error::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        Error::DatabaseUnavailable(_) | Error::DatabaseMissing { .. } | Error::NotInitialized | Error::Busy => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

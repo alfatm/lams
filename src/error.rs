@@ -76,6 +76,14 @@ pub enum Error {
          the other repository to {project} instead"
     )]
     ProjectBound { key: String, project: Uuid },
+    #[error(
+        "the server answers, but it has no database {name}{}",
+        left.as_ref().map_or_else(|| "; a backup brings it back with `lams restore`".into(), |left| format!(
+            ". A restore was cut short: everything is in {left}. Bring it back in `psql` on the database postgres with \
+             ALTER DATABASE \"{left}\" RENAME TO \"{name}\", then restore again"
+        ))
+    )]
+    DatabaseMissing { name: String, left: Option<String> },
     #[error("the database is unavailable: {0}")]
     DatabaseUnavailable(String),
     #[error("{name} is not allowed to do this: it needs {needs}")]
@@ -179,6 +187,7 @@ impl Error {
             Self::ProjectAmbiguous { .. } => "project_ambiguous",
             Self::ProjectNotFound(_) => "project_not_found",
             Self::ProjectBound { .. } => "project_bound",
+            Self::DatabaseMissing { .. } => "database_missing",
             Self::DatabaseUnavailable(_) => "database_unavailable",
             Self::Forbidden { .. } => "forbidden",
             Self::TokenRefused => "token_refused",

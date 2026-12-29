@@ -62,6 +62,12 @@ impl Container {
         Ok(absent_is_none(volume)?.is_some())
     }
 
+    /// Whether `up` can work here at all.
+    pub async fn check_compose(&self) -> Result<()> {
+        let version = self.run(&["compose", "version"]).await;
+        version.map(drop).map_err(|error| failed(&format!("Compose is needed, a plugin of docker: {error}")))
+    }
+
     /// Gets the image of this version, unless it is here: a host without network has it from a file.
     pub async fn fetch(&self) -> Result<()> {
         let image = Self::pinned_image();

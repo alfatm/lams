@@ -21,6 +21,10 @@ pub struct Config {
     pub database_url: Option<String>,
 }
 
+/// The settings of a first start until it is through. The password must not get lost once the volume is made with it, and
+/// what is not finished must not look like a database that was lost.
+const STARTING: &str = "first-start.json";
+
 /// `LAMS_CONFIG_DIR`, or the user's configuration directory.
 pub fn directory() -> Result<PathBuf> {
     let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
@@ -33,19 +37,37 @@ pub fn directory() -> Result<PathBuf> {
 impl Config {
     /// An absent file is an empty one.
     pub fn read(directory: &Path) -> Result<Self> {
-        let path = directory.join("config.json");
-        let Some(text) = private_file(&path)? else { return Ok(Self::default()) };
-        // The reason stays out: it may quote the password.
-        serde_json::from_str(&text).map_err(|_| invalid(&path, "it is not {\"database_url\": \"postgres://…\"}"))
+        Self::read_from(&directory.join("config.json"))
     }
 
-    /// Never in place of another one.
-    pub fn write_new(&self, directory: &Path) -> Result<()> {
-        let path = directory.join("config.json");
+    /// Of a first start that did not get through.
+    pub fn starting(directory: &Path) -> Result<Self> {
+        Self::read_from(&directory.join(STARTING))
+    }
+
+    fn read_from(path: &Path) -> Result<Self> {
+        let Some(text) = private_file(path)? else { return Ok(Self::default()) };
+        // The reason stays out: it may quote the password.
+        serde_json::from_str(&text).map_err(|_| invalid(path, "it is not {\"database_url\": \"postgres://…\"}"))
+    }
+
+    /// Kept until [`Config::started`]. Never in place of another one.
+    pub fn start(&self, directory: &Path) -> Result<()> {
+        let settled = directory.join("config.json");
+        if settled.exists() {
+            return Err(invalid(&settled, "it is here already, without a database_url; add it"));
+        }
+        let path = directory.join(STARTING);
         let text = serde_json::to_string_pretty(self).expect("plain fields");
         let written =
             write_new(directory, &path, &format!("{text}\n")).map_err(|error| invalid(&path, &error.to_string()))?;
-        if written { Ok(()) } else { Err(invalid(&path, "it is here already, without a database_url; add it")) }
+        if written { Ok(()) } else { Err(invalid(&path, "another `lams up` is at work")) }
+    }
+
+    /// The first start is through: from now on these are the settings.
+    pub fn started(directory: &Path) -> Result<()> {
+        let (from, to) = (directory.join(STARTING), directory.join("config.json"));
+        std::fs::rename(from, &to).map_err(|error| invalid(&to, &error.to_string()))
     }
 }
 
@@ -162,7 +184,7 @@ impl LazyStore {
 }
 
 pub fn connect_options(url: Option<&str>) -> Result<PgConnectOptions> {
-    let missing = "set LAMS_DATABASE_URL, pass --database-url or write it to config.json";
+    let missing = "run `lams up` first, or set LAMS_DATABASE_URL for a database of your own";
     let url = url.ok_or_else(|| Error::invalid("database_url", missing))?;
     // The reason stays out: it may quote the password.
     PgConnectOptions::from_str(url).map_err(|_| Error::invalid("database_url", "it is not a postgres:// URL"))

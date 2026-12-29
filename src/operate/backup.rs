@@ -13,6 +13,8 @@ use uuid::Uuid;
 use super::container::{Container, login};
 use crate::store::Store;
 use crate::store::audit::Verified;
+use crate::store::databases::{CHECKED, REPLACED, RESTORED};
+use crate::store::removals::Removals;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,17 +30,16 @@ pub struct Backup {
 pub struct Restored {
     #[serde(flatten)]
     pub verified: Verified,
-    /// What was forgotten and revoked after the backup, and is so again. None when the replaced database could not be read.
-    pub again: Option<Again>,
+    /// Memories that were forgotten after the backup, and are so again.
+    pub forgotten: usize,
+    /// What the replaced database could not tell, and why. As much as the backup knew of it is back.
+    pub not_repeated: Vec<String>,
     /// The database that was here before. Nothing deletes it.
     pub replaced: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct Again {
-    pub forgotten: usize,
-    pub revoked: Vec<String>,
-}
+/// What a file is called until it is checked.
+const PART: &str = ".lams-backup-";
 
 /// `LAMS_BACKUP_DIR`, or a directory beside the other data of the user.
 pub fn directory() -> Result<PathBuf> {
@@ -47,6 +48,14 @@ pub fn directory() -> Result<PathBuf> {
     set("LAMS_BACKUP_DIR")
         .or_else(|| Some(data()?.join("lams/backups")))
         .ok_or_else(|| Error::invalid("file", "set LAMS_BACKUP_DIR, there is no HOME"))
+}
+
+/// A database beside this one. With a stamp, for people, and never the same twice, because after an error it is dropped.
+fn beside(options: &PgConnectOptions, kind: &str) -> PgConnectOptions {
+    let name = options.get_database().unwrap_or_else(|| options.get_username());
+    let random = Uuid::new_v4().simple().to_string();
+    let name = format!("{name}{kind}{}_{}", Utc::now().format("%y%m%d%H%M%S"), &random[..4]);
+    options.clone().database(&name)
 }
 
 /// Writes the whole database to a new file, and reads it back into a database of its own to see that it is good.
@@ -64,7 +73,7 @@ pub async fn backup(container: &Container, options: &PgConnectOptions, file: Opt
         return Err(failed(std::io::ErrorKind::AlreadyExists.into()));
     }
     let part = tempfile::Builder::new()
-        .prefix(".lams-backup-")
+        .prefix(PART)
         .make_in(parent, |path| OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path))
         .map_err(failed)?;
     let login = login(options);
@@ -72,7 +81,7 @@ pub async fn backup(container: &Container, options: &PgConnectOptions, file: Opt
     container.exec(&program, None, Some(part.as_file().try_clone().map_err(failed)?)).await?;
     part.as_file().sync_all().map_err(failed)?;
 
-    let copy = options.clone().database(&format!("lams_check_{}", Uuid::new_v4().simple()));
+    let copy = beside(options, CHECKED);
     let verified = async {
         load(container, &copy, part.path()).await?;
         // Before an upgrade this also tries the migration, on the copy.
@@ -90,10 +99,14 @@ pub async fn backup(container: &Container, options: &PgConnectOptions, file: Opt
 
 /// Reads the file into a new database, which takes the place of the present one only when it is found good.
 pub async fn restore(container: &Container, options: &PgConnectOptions, file: &Path) -> Result<Restored> {
-    // Unique, because after an error the new one is dropped.
-    let stamp = format!("{}_{}", Utc::now().format("%Y%m%d_%H%M%S"), &Uuid::new_v4().simple().to_string()[..8]);
-    let new = options.clone().database(&format!("lams_restored_{stamp}"));
-    let old = options.clone().database(&format!("lams_replaced_{stamp}"));
+    let _alone = Store::restoring(options).await?;
+    let present = Store::reach(options).await;
+    // A restore was cut short, and what this one has to learn from is under another name. Any other trouble with the
+    // present database is a reason to restore.
+    if let Err(error @ Error::DatabaseMissing { left: Some(_), .. }) = present {
+        return Err(error);
+    }
+    let new = beside(options, RESTORED);
     let loaded = async {
         load(container, &new, file).await?;
         // A backup of an older version.
@@ -105,27 +118,38 @@ pub async fn restore(container: &Container, options: &PgConnectOptions, file: &P
         Store::drop_database(&new).await?;
         return Err(Error::BackupUnusable(error.to_string()));
     }
-    // From here on nobody writes into the old one, so nothing forgotten in the last moment is missed.
+    let replaced = replace(options, &new).await;
+    if replaced.is_err() {
+        Store::drop_database(&new).await?;
+    }
+    replaced
+}
+
+async fn replace(options: &PgConnectOptions, new: &PgConnectOptions) -> Result<Restored> {
+    let old = beside(options, REPLACED);
+    // From here on nobody writes into it, so nothing forgotten in the last moment is missed.
     let had_one = Store::rename_database(options, &old).await?;
     let finished = async {
-        let again = if had_one { Store::repeat_removals(&old, &new).await } else { Ok(Again::default()) };
-        let verified = Store::verify_at(&new, None).await?;
-        Store::rename_database(&new, options).await?;
-        // A database that cannot be read is a reason to restore, and none to stop.
-        Ok::<_, Error>((again.ok(), verified))
+        let (forgotten, not_repeated) = if had_one {
+            let removals = Removals::read(&old).await;
+            (removals.repeat(new).await?, removals.unread)
+        } else {
+            (0, vec!["everything: there was no database to read it from".into()])
+        };
+        let verified = Store::verify_at(new, None).await?;
+        Store::rename_database(new, options).await?;
+        let replaced = had_one.then(|| old.get_database().map(str::to_owned)).flatten();
+        Ok(Restored { verified, forgotten, not_repeated, replaced })
     };
     let finished = finished.await;
-    let (again, verified) = match finished {
-        Ok(finished) => finished,
-        Err(error) => {
-            if had_one {
-                Store::rename_database(&old, options).await?;
-            }
-            return Err(error);
+    if finished.is_err() && had_one {
+        let back = Store::rename_database(&old, options).await;
+        if back.is_err() {
+            // Tells under which name it is.
+            Store::reach(options).await?;
         }
-    };
-    let replaced = had_one.then(|| old.get_database().map(str::to_owned)).flatten();
-    Ok(Restored { verified, again, replaced })
+    }
+    finished
 }
 
 async fn load(container: &Container, into: &PgConnectOptions, file: &Path) -> Result<()> {
@@ -148,4 +172,11 @@ pub fn newest() -> Result<Option<(PathBuf, Duration)>> {
         is_backup.then(|| (entry.path(), age))
     });
     Ok(dated.min_by_key(|(_, age)| *age))
+}
+
+/// Files of backups that were cut short.
+pub fn unfinished() -> Result<Vec<PathBuf>> {
+    let Ok(entries) = std::fs::read_dir(directory()?) else { return Ok(Vec::new()) };
+    let parts = entries.flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with(PART));
+    Ok(parts.map(|entry| entry.path()).collect())
 }

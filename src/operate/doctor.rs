@@ -40,6 +40,9 @@ fn check(name: &'static str, verdict: Verdict, detail: impl Into<String>) -> Che
 pub async fn examine(directory: &Path, access: Result<Access>) -> Vec<Check> {
     let mut checks = vec![container().await];
     checks.extend(free_space().await);
+    if let Ok(access) = &access {
+        checks.extend(left_beside(access).await);
+    }
     let store = async { access?.open().await };
     let store = store.await;
     let model = model::directory().map_err(|error| error.to_string()).and_then(|directory| Model::load(&directory));
@@ -55,6 +58,10 @@ pub async fn examine(directory: &Path, access: Result<Access>) -> Vec<Check> {
         Err(error) => checks.push(check("database", Verdict::Error, error.to_string())),
     }
     checks.push(newest_backup());
+    let unfinished = backup::unfinished().unwrap_or_default();
+    checks.extend(unfinished.iter().map(|file| {
+        check("backup", Verdict::Warning, format!("{} was cut short; delete it, unless one is running", file.display()))
+    }));
     let key = directory.join("node.pem");
     if key.exists() {
         checks.push(match crate::peer::Identity::of(directory) {
@@ -94,6 +101,17 @@ async fn free_space() -> Option<Check> {
     let free: u64 = said.lines().last()?.split_whitespace().nth(3)?.parse().ok()?;
     let detail = format!("{} MiB are free for the database", free / 1024);
     Some(check("disk", if free < FREE_MIN_KIB { Verdict::Error } else { Verdict::Ok }, detail))
+}
+
+/// They hold every text in full, also those that were forgotten since.
+async fn left_beside(access: &Access) -> Option<Check> {
+    // Without an answer the check of the database tells why.
+    let left = Store::left_beside(&access.options).await.ok()?;
+    let detail = format!(
+        "a restore or a backup has left {}. When you need nothing from there, drop them with `dropdb` in the container",
+        left.join(", ")
+    );
+    (!left.is_empty()).then(|| check("left_beside", Verdict::Warning, detail))
 }
 
 async fn memories(store: &Store, has_model: bool) -> Vec<Check> {

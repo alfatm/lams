@@ -29,52 +29,72 @@ pub struct Up {
 /// `url` is the known address of the database, if there is one. A new one is written to the configuration.
 pub async fn up(directory: &Path, url: Option<String>, port: u16, author: &str) -> Result<Up> {
     let container = Container::find()?;
-    let is_first = url.is_none();
-    let url = match url {
-        Some(url) => url,
+    container.check_compose().await?;
+    let access =
+        |url: &str| Ok::<_, Error>(Access { options: connect_options(Some(url))?, token: None, author: author.into() });
+    match url {
+        Some(url) => again(&container, &url, &access(&url)?).await,
         None => {
-            let volume = container.has_volume().await?;
-            if volume {
-                return Err(Error::invalid(
-                    "database_url",
-                    "there is a volume of an earlier installation, but nothing says how to log in to it. Set \
-                     LAMS_DATABASE_URL with the password that was used then",
-                ));
-            }
-            // Whatever can fail on a new host fails here, while nothing is written yet and `up` can be called again.
-            container.fetch().await?;
-            TcpListener::bind(("127.0.0.1", port))
-                .map_err(|error| Error::invalid("port", format!("{port}: {error}; choose another with --port")))?;
-            let password = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-            let url = format!("postgres://lams:{password}@127.0.0.1:{port}/lams");
-            // Before the volume is made: a password that nobody knows would lock its data in.
-            Config { database_url: Some(url.clone()) }.write_new(directory)?;
-            url
+            let url = first_url(&container, directory, port).await?;
+            let done = first(&container, &url, &access(&url)?).await?;
+            Config::started(directory)?;
+            Ok(done)
         }
-    };
-    let (password, port) = of_container(&url)?;
-    let access = Access { options: connect_options(Some(&url))?, token: None, author: author.into() };
+    }
+}
+
+/// The address of a new database, or of one whose first start did not get through.
+async fn first_url(container: &Container, directory: &Path, port: u16) -> Result<String> {
+    let begun = Config::starting(directory)?.database_url;
+    if let Some(url) = begun {
+        return Ok(url);
+    }
+    let volume = container.has_volume().await?;
+    if volume {
+        return Err(Error::invalid(
+            "database_url",
+            "there is a volume of an earlier installation, but nothing says how to log in to it. Set \
+             LAMS_DATABASE_URL with the password that was used then",
+        ));
+    }
+    container.fetch().await?;
+    TcpListener::bind(("127.0.0.1", port))
+        .map_err(|error| Error::invalid("port", format!("{port}: {error}; choose another with --port")))?;
+    let password = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let url = format!("postgres://lams:{password}@127.0.0.1:{port}/lams");
+    // Before the volume is made: a password that nobody knows would lock its data in.
+    Config { database_url: Some(url.clone()) }.start(directory)?;
+    Ok(url)
+}
+
+async fn first(container: &Container, url: &str, access: &Access) -> Result<Up> {
+    run(container, url).await?;
+    let opened = access.open().await;
+    match opened {
+        // It was cut short after this.
+        Ok(_) => {}
+        Err(Error::NotInitialized) => Store::init(&access.options).await?,
+        Err(error) => return Err(error),
+    }
+    Ok(Up { image: Container::pinned_image(), initialized: true, migrated: false, backup: None })
+}
+
+async fn again(container: &Container, url: &str, access: &Access) -> Result<Up> {
     let mut done = Up { image: Container::pinned_image(), initialized: false, migrated: false, backup: None };
     let present = container.image().await?;
     if present.is_some_and(|image| image != done.image) {
         // The old server writes it: the new one may not read this volume.
         container.start().await?;
         wait(&access.options).await?;
-        done.backup = Some(backup::backup(&container, &access.options, None).await?);
+        done.backup = Some(backup::backup(container, &access.options, None).await?);
     }
-    container.up(&password, port).await?;
-    if is_first {
-        container.settle().await?;
-        Store::init(&access.options).await?;
-        done.initialized = true;
-        return Ok(done);
-    }
+    run(container, url).await?;
     let opened = access.open().await;
     match opened {
         Ok(_) => {}
         Err(Error::SchemaOutdated) => {
             if done.backup.is_none() {
-                done.backup = Some(backup::backup(&container, &access.options, None).await?);
+                done.backup = Some(backup::backup(container, &access.options, None).await?);
             }
             Store::migrate(&access.options).await?;
             done.migrated = true;
@@ -82,6 +102,12 @@ pub async fn up(directory: &Path, url: Option<String>, port: u16, author: &str) 
         Err(error) => return Err(error),
     }
     Ok(done)
+}
+
+async fn run(container: &Container, url: &str) -> Result<()> {
+    let (password, port) = of_container(url)?;
+    container.up(&password, port).await?;
+    container.settle().await
 }
 
 async fn wait(options: &PgConnectOptions) -> Result<()> {
