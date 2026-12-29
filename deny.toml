@@ -1,0 +1,35 @@
+# `cargo deny check`: known holes, licences that a binary may carry, and where the code comes from.
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[advisories]
+yanked = "deny"
+ignore = [
+    # Unmaintained, no known hole. sqlx and schemars bring it too; it goes when they have another one for both.
+    "RUSTSEC-2026-0543",
+]
+
+[licenses]
+# All of them let a binary be passed on together with their texts, which scripts/dist.sh puts beside it.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+# Its source has to stay available: THIRD-PARTY.md links to it, unchanged.
+exceptions = [{ allow = ["MPL-2.0"], crate = "colored" }]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+# One library for TLS and hashes of keys.
+deny = [{ crate = "openssl-sys" }, { crate = "ring" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
