@@ -142,6 +142,9 @@ lams serve                                     # goes on by itself, every 60 sec
 | A new key, or a revoked host back again | `lams peer pair` with the same name, then `peer add`. The old key and the old rights end with the first of them |
 | Versions | both need a `lams` that speaks the same version of the exchange; otherwise it stops with `protocol_mismatch` and loses nothing |
 
+The search by meaning finds what came over after `lams serve` has read it in the background, some texts a second, or after
+`lams reindex`. The search by words finds it at once.
+
 A project that was bound by hand has to be bound on the other host too: `lams project bind --project <id>`.
 
 `lams sync status` shows for each peer how many changes are still to get and to give, the last error, and what needs you:

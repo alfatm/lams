@@ -558,7 +558,7 @@ async fn run(cli: Cli) -> Result<Value> {
             }
         }
         Command::Sync(SyncCommand::Status) => Ok(json!(open().await?.sync_status().await?)),
-        Command::Sync(SyncCommand::Now { peer, full }) => sync_now(&open_with_model().await?, peer, full).await,
+        Command::Sync(SyncCommand::Now { peer, full }) => sync_now(&open().await?, peer, full).await,
         Command::Search(args) => {
             let store = open_with_model().await?;
             let query = Query { text: args.query, limit: args.limit.into(), kinds: args.kinds, session: args.session };
@@ -662,10 +662,8 @@ async fn sync_now(store: &Store, only: Option<String>, full: bool) -> Result<Val
         failed.extend(result.failed.iter().map(|reason| format!("{}: {reason}", peer.name)));
         exchanged.insert(peer.name.clone(), json!(result));
     }
-    // Without the model the search by words finds the new ones all the same.
-    let meanings = store.reindex().await.ok();
     if failed.is_empty() {
-        Ok(json!({ "exchanged": exchanged, "meanings": meanings }))
+        Ok(json!({ "exchanged": exchanged }))
     } else {
         Err(Error::SyncIncomplete { failed, exchanged: exchanged.into() })
     }
