@@ -17,9 +17,9 @@ lams model install              # optional, about 130 MB: finds by meaning, not 
 lams doctor                     # what is missing, and what to do about it
 ```
 
-`lams up` makes a password, keeps it in `~/.config/lams/config.json`, and starts pgrust on `127.0.0.1:5442` (`--port`). The
-memories are in the volume `lams_data`. It is safe to repeat, also after a first start that did not get through, and never fills an empty database in the place of a
-known one.
+`lams up` makes a password, keeps it in `~/.config/lams/config.json`, and starts pgrust on `127.0.0.1:5442` (`--port`).
+The memories are in the volume `lams_data`. It is safe to repeat, also after a first start that did not get through, and
+never fills an empty database in the place of a known one.
 
 The model ([bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5), MIT) runs on the CPU and sends nothing
 anywhere. Its files are pinned by checksum. Memories saved before get their meanings from `lams reindex`.
@@ -357,10 +357,12 @@ which of them went through LAMS.
 
 `just check` before every commit, `just test` for the tests against a throwaway pgrust, `just eval` for the quality of the
 search.
+`just deny` checks the dependencies, `just dist` builds the archive of a release: the same commit gives the same bytes.
 `scripts/check-install.sh <lams>` installs, damages and restores it as on a new host. `scripts/check-failures.sh <lams>`
 cuts the power and fills the disk.
 [docs/decisions.md](docs/decisions.md) has the reasons behind the design.
 
 ## License
 
-MIT OR Apache-2.0.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you like. A release has the notices of everything in it in
+`THIRD-PARTY.md`. pgrust is a program of its own under AGPL-3.0: `lams up` gets its unchanged image from its authors.

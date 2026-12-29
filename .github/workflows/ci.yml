@@ -25,6 +25,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
       - run: just check
+      # Apart from the others: a hole can become known without any change here.
+      - run: just deny
 
   # Runs every statement under each planner setting too.
   test:
@@ -70,3 +72,7 @@ jobs:
       - if: steps.model.outputs.cache-hit != 'true'
         run: cargo run --release --locked -- model install
       - run: just eval
+
+  # The archive of a release, on a host that has never seen LAMS.
+  install:
+    uses: ./.github/workflows/dist.yml
