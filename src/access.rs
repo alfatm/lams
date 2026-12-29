@@ -15,19 +15,25 @@ pub enum Caller {
         id: Uuid,
         name: String,
     },
+    /// Another host, known by its key. With another key it is another host, even under the same name.
+    Peer {
+        id: Uuid,
+        name: String,
+        fingerprint: String,
+    },
 }
 
 impl Caller {
     pub fn name(&self) -> &str {
         match self {
-            Self::Owner { name } | Self::Principal { name, .. } => name,
+            Self::Owner { name } | Self::Principal { name, .. } | Self::Peer { name, .. } => name,
         }
     }
 
     pub(crate) fn id(&self) -> Option<Uuid> {
         match self {
             Self::Owner { .. } => None,
-            Self::Principal { id, .. } => Some(*id),
+            Self::Principal { id, .. } | Self::Peer { id, .. } => Some(*id),
         }
     }
 }

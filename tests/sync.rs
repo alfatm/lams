@@ -51,11 +51,11 @@ impl Host {
         format!("https://{address}")
     }
 
-    async fn call(&self, peer: &str) -> lams::Result<Exchanged> {
+    async fn call(&self, peer: &str) -> Exchanged {
         self.call_with(peer, false).await
     }
 
-    async fn call_with(&self, peer: &str, anew: bool) -> lams::Result<Exchanged> {
+    async fn call_with(&self, peer: &str, anew: bool) -> Exchanged {
         let peers = self.store.peers_to_call().await.unwrap();
         let peer = peers.iter().find(|known| known.name == peer).expect("a known peer");
         sync::exchange(&self.store, self.directory.path(), peer, anew).await
@@ -107,17 +107,17 @@ async fn two_hosts_that_wrote_apart_end_up_the_same() {
     let own = Scope::Session("s".into());
     let private = left.store.save(&remote("host.example/acme/api"), &own, &draft("Private")).await.unwrap();
 
-    let exchanged = right.call("left").await.unwrap();
+    let exchanged = right.call("left").await;
     assert_eq!((exchanged.received, exchanged.sent), (Counts { forgotten: 1, ..sent(1) }, sent(2)));
     assert_eq!(right.store.get(private.id).await.unwrap_err().code(), "not_found");
     left.store.forget(private.id, &[private.revision]).await.unwrap();
-    right.call("left").await.unwrap();
+    right.call("left").await;
     assert_eq!(right.store.get(private.id).await.unwrap_err().code(), "not_found");
 
     // Edits and a deletion while the line is down, on both sides.
     let ours = retitle(&left.store, base.id, base.revision, "Ours").await.unwrap();
     let theirs = retitle(&right.store, base.id, base.revision, "Theirs").await.unwrap();
-    right.call("left").await.unwrap();
+    right.call("left").await;
     for host in [&left, &right] {
         assert!(host.store.get(base.id).await.unwrap().conflict);
         assert_eq!(host.store.sync_status().await.unwrap().conflicts, [base.id]);
@@ -125,21 +125,21 @@ async fn two_hosts_that_wrote_apart_end_up_the_same() {
     let both = [ours.revision, theirs.revision];
     let settled =
         right.store.revise(base.id, &both, Default::default(), Default::default(), "bob".into()).await.unwrap();
-    right.call("left").await.unwrap();
+    right.call("left").await;
     assert_eq!(left.store.get(base.id).await.unwrap().current[0].revision, settled.revision);
     left.store.forget(base.id, &[settled.revision]).await.unwrap();
     retitle(&right.store, base.id, settled.revision, "Too late").await.unwrap();
-    right.call("left").await.unwrap();
+    right.call("left").await;
     for host in [&left, &right] {
         assert_eq!(host.store.get(base.id).await.unwrap_err().code(), "forgotten");
     }
 
     // What came back once is not news any more: no entry is written, and nothing goes round in circles.
-    right.call("left").await.unwrap();
+    right.call("left").await;
     let entries = async |host: &Host| host.store.verify(None).await.unwrap().entries;
     let before = (entries(&left).await, entries(&right).await);
-    assert_eq!(right.call("left").await.unwrap(), Exchanged::default());
-    assert_eq!(right.call_with("left", true).await.unwrap(), Exchanged::default());
+    assert_eq!(right.call("left").await, Exchanged::default());
+    assert_eq!(right.call_with("left", true).await, Exchanged::default());
     assert_eq!((entries(&left).await, entries(&right).await), before);
     let mut mine = left.shared().await;
     mine.as_array_mut().unwrap().retain(|memory| memory["id"] != json!(private.id));
@@ -162,8 +162,13 @@ struct Ends {
 
 impl Ends {
     fn of(left: &Host, right: &Host, ids: (Uuid, Uuid), area: Area) -> Self {
-        let peer = |id| Caller::Principal { id, name: "peer".into() };
-        Self { from: left.store.clone().acting_as(peer(ids.0)), to: right.store.clone().acting_as(peer(ids.1)), area }
+        let peer =
+            |id, host: &Host| Caller::Peer { id, name: "peer".into(), fingerprint: host.identity().fingerprint() };
+        Self {
+            from: left.store.clone().acting_as(peer(ids.0, right)),
+            to: right.store.clone().acting_as(peer(ids.1, left)),
+            area,
+        }
     }
 
     async fn page(&self, after: &Cursor) -> Page {
@@ -206,7 +211,7 @@ async fn a_page_counts_once_however_often_and_in_whatever_order_it_comes() {
     // The line breaks here. The next exchange brings the rest, and what was written meanwhile.
     save(150).await;
     assert_eq!(right.store.sync_status().await.unwrap().peers[0].areas[0].to_get, 50);
-    assert_eq!(right.call("left").await.unwrap().received, sent(51));
+    assert_eq!(right.call("left").await.received, sent(51));
     assert_eq!(left.shared().await, right.shared().await);
 }
 
@@ -224,7 +229,7 @@ async fn a_page_that_cannot_be_stored_leaves_nothing_behind() {
     connection.execute("ALTER TABLE away RENAME TO audit").await.unwrap();
     assert!(right.store.export().await.unwrap().memories.is_empty());
     assert_eq!(ends.to.read_until(Area::Global).await.unwrap(), Cursor::default());
-    assert_eq!(right.call("left").await.unwrap().received, sent(2));
+    assert_eq!(right.call("left").await.received, sent(2));
 }
 
 #[tokio::test]
@@ -247,7 +252,7 @@ async fn the_history_decides_and_not_the_clocks() {
 async fn what_builds_on_a_refused_revision_brings_its_whole_history() {
     let (left, right, ends) = ends(Area::Global).await;
     let saved = left.store.save(&nowhere(), &Scope::Global, &draft("One")).await.unwrap();
-    right.call("left").await.unwrap();
+    right.call("left").await;
     let revised = retitle(&left.store, saved.id, saved.revision, "Two").await.unwrap();
     // An older filter on the left has let it pass.
     let until = ends.to.read_until(Area::Global).await.unwrap();
@@ -267,7 +272,7 @@ async fn what_builds_on_a_refused_revision_brings_its_whole_history() {
     assert!(matches!(taken, Taken::Wanted(ids) if ids == BTreeSet::from([saved.id])));
     // Not a part of the page is stored.
     assert_eq!(right.store.export().await.unwrap().memories.len(), 1);
-    assert_eq!(right.call("left").await.unwrap().received, sent(4));
+    assert_eq!(right.call("left").await.received, sent(4));
     assert_eq!(left.shared().await, right.shared().await);
     assert_eq!(right.store.get(saved.id).await.unwrap().current[0].title, "Three");
 }
@@ -285,7 +290,7 @@ async fn a_text_with_a_secret_is_not_taken_and_the_owner_hears_of_it() {
     assert!(status.contains("secret_found") && !status.contains(&secret), "{status}");
     assert_eq!(right.store.audit(1).await.unwrap()[0].result, "secret_found");
     // Corrected there, or read by a better filter here.
-    assert_eq!(right.call_with("left", true).await.unwrap().received, sent(1));
+    assert_eq!(right.call_with("left", true).await.received, sent(1));
     assert!(right.store.sync_status().await.unwrap().peers[0].refused.is_empty());
 }
 
@@ -293,7 +298,7 @@ async fn a_text_with_a_secret_is_not_taken_and_the_owner_hears_of_it() {
 async fn a_refusal_is_told_until_the_revision_is_here_after_all() {
     let (left, right, ends) = ends(Area::Global).await;
     let saved = left.store.save(&nowhere(), &Scope::Global, &draft("One")).await.unwrap();
-    right.call("left").await.unwrap();
+    right.call("left").await;
     let refused = retitle(&left.store, saved.id, saved.revision, "Theirs").await.unwrap();
     let until = ends.to.read_until(Area::Global).await.unwrap();
     let mut page = ends.page(&until).await;
@@ -301,12 +306,12 @@ async fn a_refusal_is_told_until_the_revision_is_here_after_all() {
     ends.to.take(&page).await.unwrap();
     // Our own edit goes there and comes back, and says nothing about theirs.
     retitle(&right.store, saved.id, saved.revision, "Ours").await.unwrap();
-    right.call("left").await.unwrap();
-    right.call("left").await.unwrap();
+    right.call("left").await;
+    right.call("left").await;
     assert!(left.store.get(saved.id).await.unwrap().conflict);
     let status = right.store.sync_status().await.unwrap();
     assert_eq!(status.peers[0].refused.iter().map(|refusal| refusal.memory_id).collect::<Vec<_>>(), [saved.id]);
-    right.call_with("left", true).await.unwrap();
+    right.call_with("left", true).await;
     assert!(right.store.sync_status().await.unwrap().peers[0].refused.is_empty());
     assert!(right.store.get(saved.id).await.unwrap().current.iter().any(|now| now.revision == refused.revision));
 
@@ -321,6 +326,114 @@ async fn a_refusal_is_told_until_the_revision_is_here_after_all() {
     assert_eq!(right.store.sync_status().await.unwrap().peers[0].refused.len(), 1);
     right.store.forget(saved.id, &current).await.unwrap();
     assert!(right.store.sync_status().await.unwrap().peers[0].refused.is_empty());
+}
+
+#[tokio::test]
+async fn one_revision_with_two_texts_stays_on_the_list() {
+    let (left, right) = paired(ALL, ALL).await;
+    let saved = left.store.save(&nowhere(), &Scope::Global, &draft("One")).await.unwrap();
+    right.call("left").await;
+    sql(&left.options).await.execute("UPDATE revision SET title = 'Changed past LAMS'").await.unwrap();
+    right.call_with("left", true).await;
+    let refused = async || right.store.sync_status().await.unwrap().peers[0].refused.clone();
+    assert_eq!(refused().await[0].code, "revision_differs");
+    retitle(&right.store, saved.id, saved.revision, "Two").await.unwrap();
+    right.call("left").await;
+    right.call("left").await;
+    assert_eq!(refused().await.len(), 1);
+    sql(&left.options).await.execute("UPDATE revision SET title = 'One' WHERE title <> 'Two'").await.unwrap();
+    right.call_with("left", true).await;
+    assert!(refused().await.is_empty());
+}
+
+#[tokio::test]
+async fn what_was_refused_and_then_imported_is_settled() {
+    let (left, right, ends) = ends(Area::Global).await;
+    left.store.save(&nowhere(), &Scope::Global, &draft("One")).await.unwrap();
+    let mut page = ends.page(&Cursor::default()).await;
+    page.memories[0].revisions[0].content = format!("ghp_{}", "a1B2".repeat(9));
+    ends.to.take(&page).await.unwrap();
+    assert_eq!(right.store.sync_status().await.unwrap().peers[0].refused.len(), 1);
+    right.store.import(&left.store.export().await.unwrap(), false).await.unwrap();
+    assert!(right.store.sync_status().await.unwrap().peers[0].refused.is_empty());
+}
+
+#[tokio::test]
+async fn a_text_is_erased_also_where_the_filters_dislike_its_place() {
+    let (left, right) = paired(ALL, ALL).await;
+    let place = remote("host.example/acme/api");
+    let saved = left.store.save(&place, &Scope::Branch("main".into()), &draft("One")).await.unwrap();
+    right.call("left").await;
+    let renamed = format!("UPDATE memory SET scope_key = 'ghp_{}'", "a1B2".repeat(9));
+    for host in [&left, &right] {
+        sql(&host.options).await.execute(AssertSqlSafe(renamed.clone())).await.unwrap();
+    }
+    left.store.forget(saved.id, &[saved.revision]).await.unwrap();
+    right.call("left").await;
+    assert_eq!(right.store.get(saved.id).await.unwrap_err().code(), "forgotten");
+}
+
+#[tokio::test]
+async fn a_long_import_keeps_peers_waiting_but_not_the_agents() {
+    let (left, right, ends) = ends(Area::Global).await;
+    left.store.save(&nowhere(), &Scope::Global, &draft("One")).await.unwrap();
+    let page = ends.page(&Cursor::default()).await;
+    let mut import = sql(&right.options).await;
+    import.execute("BEGIN; SELECT pg_advisory_xact_lock(7809643571361182311)").await.unwrap();
+    // More of them than there are connections.
+    let calls = (0..12).map(|_| {
+        let (to, page) = (ends.to.clone(), page.clone());
+        tokio::spawn(async move { to.take(&page).await })
+    });
+    let calls: Vec<_> = calls.collect();
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    right.store.save(&nowhere(), &Scope::Global, &draft("By an agent")).await.unwrap();
+    for call in calls {
+        let code = call.await.unwrap().unwrap_err().code();
+        assert!(["busy", "database_unavailable"].contains(&code), "{code}");
+    }
+    import.execute("COMMIT").await.unwrap();
+    assert_eq!(right.call("left").await.received, sent(1));
+}
+
+#[tokio::test]
+async fn a_call_from_before_a_new_pairing_has_no_rights_after_it() {
+    let (left, right) = paired(ALL, ALL).await;
+    save(&right, "Of the right").await;
+    let old = right.store.peers_to_call().await.unwrap().remove(0);
+    let third = Host::new().await;
+    let url = third.listen().await;
+    let code = sync::pair(&third.store, &third.identity(), "right", ALL.0, ALL.1).await.unwrap();
+    sync::add(&right.store, &right.identity(), ("left", &url), &code, ALL).await.unwrap();
+    let exchanged = sync::exchange(&right.store, right.directory.path(), &old, false).await;
+    assert_eq!((exchanged.sent, exchanged.received), (Counts::default(), Counts::default()));
+    assert!(left.store.export().await.unwrap().memories.is_empty());
+    assert!(right.store.sync_status().await.unwrap().peers[0].last_sync_at.is_none());
+}
+
+#[tokio::test]
+async fn a_host_that_talks_nonsense_is_left_alone_after_a_while() {
+    use axum::routing::post;
+    let (left, right) = (Host::new().await, Host::new().await);
+    save(&right, "Of the right").await;
+    let listener = peer::listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let global = json!("global");
+    let end = json!({ "seq": 5, "hash": "x" });
+    let project = json!(right.store.export().await.unwrap().projects[0].id);
+    let welcome = json!({ "gives": [[global, end]], "takes": [[project, end]] });
+    let says = |data: Value| post(async move || json!({ "ok": true, "data": data }).to_string());
+    let router = axum::Router::new()
+        .route("/sync/pair", says(json!({})))
+        .route("/sync/hello", says(welcome))
+        .route("/sync/pull", says(Value::Null))
+        .route("/sync/push", says(json!({ "elsewhere": { "seq": 0, "hash": "" } })));
+    tokio::spawn(peer::serve(listener, peer::acceptor(&left.identity()).unwrap(), router));
+    let code = format!("lams_{}.{}", "0".repeat(64), left.identity().fingerprint());
+    sync::add(&right.store, &right.identity(), ("left", &url), &code, ALL).await.unwrap();
+    let failed = right.call("left").await.failed;
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert!(failed[1].contains("do not agree"), "{failed:?}");
 }
 
 #[tokio::test]
@@ -340,12 +453,12 @@ async fn one_endless_history_does_not_hold_up_the_rest() {
     }
     left.store.import(&archive, false).await.unwrap();
     let other = left.store.save(&nowhere(), &Scope::Global, &draft("Other")).await.unwrap();
-    right.call("left").await.unwrap();
+    right.call("left").await;
     right.store.get(other.id).await.unwrap();
     let status = right.store.sync_status().await.unwrap();
     assert_eq!(status.peers[0].refused.iter().map(|refusal| refusal.memory_id).collect::<Vec<_>>(), [saved.id]);
     // From the beginning no gap is left, so it comes page by page.
-    right.call_with("left", true).await.unwrap();
+    right.call_with("left", true).await;
     assert_eq!(left.shared().await, right.shared().await);
 }
 
@@ -365,7 +478,7 @@ async fn trouble_with_one_project_does_not_stop_the_others() {
         .unwrap();
     let failing = format!("ALTER TABLE memory ADD CONSTRAINT broken CHECK (id <> '{}')", broken.id);
     sql(&right.options).await.execute(AssertSqlSafe(failing)).await.unwrap();
-    let exchanged = right.call("left").await.unwrap();
+    let exchanged = right.call("left").await;
     assert_eq!((exchanged.received, exchanged.sent, exchanged.failed.len()), (sent(1), sent(1), 1), "{exchanged:?}");
     right.store.get(fine.id).await.unwrap();
     left.store.get(ours.id).await.unwrap();
@@ -400,7 +513,7 @@ async fn pairing_again_leaves_only_the_rights_named_now() {
     let code = sync::pair(&left.store, &left.identity(), "right", Area::Global, Level::Read).await.unwrap();
     let url = right.store.sync_status().await.unwrap().peers[0].url.clone().unwrap();
     sync::add(&right.store, &right.identity(), ("left", &url), &code, ALL).await.unwrap();
-    assert_eq!(right.call("left").await.unwrap(), Exchanged::default());
+    assert_eq!(right.call("left").await, Exchanged::default());
     let principals = left.store.principals().await.unwrap();
     assert_eq!(principals[0].grants.len(), 1, "{principals:?}");
 }
@@ -415,9 +528,9 @@ async fn strangers_that_hold_the_line_are_sent_away() {
     for _ in 0..64 {
         lines.push(peer::Line::open(&identity, &peer.url, &peer.fingerprint).await.unwrap());
     }
-    assert_eq!(right.call("left").await.unwrap_err().code(), "peer_unreachable");
+    assert!(right.call("left").await.failed[0].contains("cannot reach"));
     tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-    right.call("left").await.unwrap();
+    assert!(right.call("left").await.failed.is_empty());
 }
 
 #[tokio::test]
@@ -436,7 +549,7 @@ async fn a_peer_gets_and_changes_only_what_both_owners_share() {
     let shares = (Area::All, Level::Write);
     sync::add(&right.store, &right.identity(), ("left", &url), &code, shares).await.unwrap();
     let theirs = save(&right, "Of the right").await;
-    let exchanged = right.call("left").await.unwrap();
+    let exchanged = right.call("left").await;
     assert_eq!((exchanged.received, exchanged.sent), (sent(1), Counts::default()));
     assert_eq!(right.store.export().await.unwrap().memories.len(), 2);
     // It only reads.
@@ -468,11 +581,11 @@ async fn a_peer_gets_and_changes_only_what_both_owners_share() {
 
     // A grant given later brings everything from before.
     left.store.grant("right", hidden_area, Some(Level::Read)).await.unwrap();
-    let exchanged = right.call("left").await.unwrap();
+    let exchanged = right.call("left").await;
     assert_eq!((exchanged.received, exchanged.sent), (sent(1), sent(1)));
     left.store.revoke("right").await.unwrap();
-    let refused = right.call("left").await.unwrap_err();
-    assert!(refused.to_string().contains("peer_unknown"), "{refused}");
+    let refused = right.call("left").await.failed;
+    assert!(refused[0].contains("peer_unknown"), "{refused:?}");
     assert!(right.store.sync_status().await.unwrap().peers[0].last_error.as_deref().unwrap().contains("peer_unknown"));
 }
 
@@ -506,9 +619,9 @@ async fn a_code_lets_in_one_host_for_a_short_time() {
 
     // A new code takes the place of the old key at once.
     let code = sync::pair(&left.store, &left.identity(), "right", ALL.0, ALL.1).await.unwrap();
-    assert!(right.call("left").await.unwrap_err().to_string().contains("peer_unknown"));
+    assert!(right.call("left").await.failed[0].contains("peer_unknown"));
     join(&right, &code).await.unwrap();
-    right.call("left").await.unwrap();
+    right.call("left").await;
     // An agent and a host do not share a name.
     left.store.add_principal("claude").await.unwrap();
     let taken = sync::pair(&left.store, &left.identity(), "claude", ALL.0, ALL.1).await;
@@ -540,14 +653,14 @@ async fn a_restored_backup_brings_nothing_back_and_gets_everything_again() {
     let (left, mut right) = paired(ALL, ALL).await;
     let doomed = save(&right, "Doomed").await;
     let kept = save(&right, "Kept").await;
-    right.call("left").await.unwrap();
+    right.call("left").await;
     let old = backup(&right).await;
 
     right.store = Store::open(right.options.clone()).await.unwrap();
     right.store.forget(doomed.id, &[doomed.revision]).await.unwrap();
     let revised = retitle(&right.store, kept.id, kept.revision, "Kept and revised").await.unwrap();
-    right.call("left").await.unwrap();
-    right.call("left").await.unwrap();
+    right.call("left").await;
+    right.call("left").await;
 
     // The disk is lost, and the old backup takes its place. It is used before it hears of the others.
     right.options = old;
@@ -557,7 +670,7 @@ async fn a_restored_backup_brings_nothing_back_and_gets_everything_again() {
     for n in 0..8 {
         written.push(save(&right, &format!("After the restore {n}")).await);
     }
-    right.call("left").await.unwrap();
+    right.call("left").await;
     for host in [&left, &right] {
         assert_eq!(host.store.get(doomed.id).await.unwrap_err().code(), "forgotten");
         assert_eq!(host.store.get(kept.id).await.unwrap().current[0].revision, revised.revision);
@@ -576,7 +689,7 @@ async fn one_question_answered_on_two_hosts_is_reported() {
     let mine = left.store.save(&place, &Scope::Project, &same).await.unwrap();
     let other = Draft { title: "Five retries".into(), ..same };
     let theirs = right.store.save(&place, &Scope::Project, &other).await.unwrap();
-    right.call("left").await.unwrap();
+    right.call("left").await;
     for host in [&left, &right] {
         let status = host.store.sync_status().await.unwrap();
         let [topic] = status.topics_with_several_memories.as_slice() else { panic!("{status:?}") };

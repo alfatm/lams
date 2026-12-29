@@ -146,8 +146,9 @@ CREATE TABLE peer_cursor (
 CREATE TABLE peer_refusal (
     principal_id uuid NOT NULL REFERENCES peer (principal_id),
     memory_id    uuid NOT NULL,
-    -- Settled when all of them are here after all.
+    -- Settled when all of them are here after all, unless one is here and says something else.
     revisions    uuid[] NOT NULL,
+    differs      boolean NOT NULL,
     code         text NOT NULL,
     message      text NOT NULL,
     at           timestamptz NOT NULL DEFAULT now(),

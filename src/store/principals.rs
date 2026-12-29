@@ -141,8 +141,10 @@ impl Store {
     }
 
     pub(super) async fn require_owner(&self, action: &'static str) -> Result<()> {
-        let Caller::Principal { name, .. } = &self.caller else { return Ok(()) };
-        let error = Error::Forbidden { name: name.clone(), needs: "the owner".into() };
+        if matches!(self.caller, Caller::Owner { .. }) {
+            return Ok(());
+        }
+        let error = Error::Forbidden { name: self.caller.name().into(), needs: "the owner".into() };
         Err(self.refused(Event::new(action), error).await)
     }
 
@@ -158,9 +160,19 @@ impl Store {
     /// Asks the database each time, so that a revocation counts at once. The rights stay as they are until the
     /// transaction ends: whoever takes one away waits, and nothing is written with it afterwards.
     pub(super) async fn is_allowed(&self, tx: &mut PgTransaction<'_>, area: Area, level: Level) -> Result<bool> {
-        let Caller::Principal { id, .. } = &self.caller else { return Ok(true) };
+        let Some(id) = self.caller.id() else { return Ok(true) };
         // On its own: joined into the next statement, it would wait and then still see the grant of before.
         sqlx::query("SELECT 1 FROM principal WHERE id = $1 FOR SHARE").bind(id).execute(&mut **tx).await?;
+        if let Caller::Peer { fingerprint, .. } = &self.caller {
+            let same = sqlx::query("SELECT 1 FROM peer WHERE principal_id = $1 AND fingerprint = $2")
+                .bind(id)
+                .bind(fingerprint)
+                .fetch_optional(&mut **tx)
+                .await?;
+            if same.is_none() {
+                return Ok(false);
+            }
+        }
         let levels = sqlx::query_scalar::<_, String>(
             "SELECT g.level FROM access_grant g JOIN principal p ON p.id = g.principal_id \
              WHERE p.id = $1 AND p.revoked_at IS NULL AND g.area = ANY($2)",

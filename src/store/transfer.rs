@@ -248,7 +248,7 @@ pub(super) async fn merge(
                 .bind(record.id)
                 .fetch_all(&mut **tx)
                 .await?;
-            erase(tx, record.id, record.forgotten_at.unwrap_or_else(Utc::now)).await?;
+            erase(tx, record.id, record.forgotten_at.filter(is_storable).unwrap_or_else(Utc::now)).await?;
             events.push(Event { action: "forget", previous, ..about });
             return Ok(Merged::Forgotten);
         }
@@ -315,6 +315,10 @@ fn home(record: &MemoryRecord) -> Home {
     }
 }
 
+fn is_storable(time: &DateTime<Utc>) -> bool {
+    (0..=9999).contains(&time.year())
+}
+
 /// What a record brings that is not here yet.
 enum News<'a> {
     None,
@@ -332,26 +336,6 @@ enum News<'a> {
 /// Locks the memory. The inner error is about the record: it cannot be merged.
 async fn news<'a>(tx: &mut PgTransaction<'_>, record: &'a MemoryRecord) -> Result<Result<News<'a>>> {
     let refused = |reason: &str| Ok(Err(Error::invalid("record", reason)));
-    let Some(scope) = Scope::named(&record.scope, record.scope_key.as_deref(), record.project_id) else {
-        return refused("its scope, scope_key and project do not fit together");
-    };
-    if let Err(error) = gate::check_scope(&scope) {
-        return Ok(Err(error));
-    }
-    let times = record.revisions.iter().flat_map(|revision| {
-        [Some(revision.created_at), revision.review_at, revision.expires_at].into_iter().flatten()
-    });
-    let mut times = times.chain([record.created_at]).chain(record.forgotten_at);
-    let storable = times.all(|time| (0..=9999).contains(&time.year()));
-    if !storable {
-        return refused("it has a time out of range");
-    }
-    if let Some(project) = record.project_id {
-        let present = project_by_id(tx, project).await?;
-        if present.is_none() {
-            return Ok(Err(Error::ProjectNotFound(project)));
-        }
-    }
     let here = sqlx::query_as::<_, (Option<Uuid>, String, Option<String>, bool)>(
         "SELECT project_id, scope, scope_key, forgotten_at IS NOT NULL FROM memory WHERE id = $1 FOR UPDATE",
     )
@@ -365,6 +349,30 @@ async fn news<'a>(tx: &mut PgTransaction<'_>, record: &'a MemoryRecord) -> Resul
         }
         if forgotten {
             return Ok(Ok(News::None));
+        }
+        // Whatever the filters say of its place by now, the text has to go.
+        if record.forgotten_at.is_some() && record.revisions.is_empty() {
+            return Ok(Ok(News::Forgotten { is_new }));
+        }
+    }
+    let Some(scope) = Scope::named(&record.scope, record.scope_key.as_deref(), record.project_id) else {
+        return refused("its scope, scope_key and project do not fit together");
+    };
+    if let Err(error) = gate::check_scope(&scope) {
+        return Ok(Err(error));
+    }
+    let times = record.revisions.iter().flat_map(|revision| {
+        [Some(revision.created_at), revision.review_at, revision.expires_at].into_iter().flatten()
+    });
+    let mut times = times.chain([record.created_at]).chain(record.forgotten_at);
+    let storable = times.all(|time| is_storable(&time));
+    if !storable {
+        return refused("it has a time out of range");
+    }
+    if let Some(project) = record.project_id {
+        let present = project_by_id(tx, project).await?;
+        if present.is_none() {
+            return Ok(Err(Error::ProjectNotFound(project)));
         }
     }
     match (record.forgotten_at, record.revisions.is_empty()) {
@@ -395,7 +403,7 @@ async fn news<'a>(tx: &mut PgTransaction<'_>, record: &'a MemoryRecord) -> Resul
         let parents: HashSet<Uuid> =
             links.iter().filter(|link| link.0 == revision.revision).map(|link| link.1).collect();
         if there != *here || parents != revision.parents.iter().copied().collect() {
-            return refused("a revision is here already with another content or history");
+            return Ok(Err(Error::RevisionDiffers(revision.revision)));
         }
     }
     let all_here: HashSet<Uuid> = sqlx::query_scalar("SELECT id FROM revision WHERE memory_id = $1")

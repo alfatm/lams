@@ -165,13 +165,14 @@ fn status(error: &Error) -> StatusCode {
         | Error::TopicTaken { .. }
         | Error::ProjectAmbiguous { .. }
         | Error::ProjectUnresolved { .. }
-        | Error::ProtocolMismatch { .. } => StatusCode::CONFLICT,
+        | Error::ProtocolMismatch { .. }
+        | Error::RevisionDiffers(_) => StatusCode::CONFLICT,
         Error::NotEnglish { .. }
         | Error::SecretFound { .. }
         | Error::InjectionFound { .. }
         | Error::Invalid { .. }
         | Error::RepositoryUnreadable { .. } => StatusCode::BAD_REQUEST,
-        Error::DatabaseUnavailable(_) | Error::NotInitialized => StatusCode::SERVICE_UNAVAILABLE,
+        Error::DatabaseUnavailable(_) | Error::NotInitialized | Error::Busy => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

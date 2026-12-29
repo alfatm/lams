@@ -90,7 +90,7 @@ pub struct Peer {
 
 impl Peer {
     pub fn caller(&self) -> Caller {
-        Caller::Principal { id: self.id, name: self.name.clone() }
+        Caller::Peer { id: self.id, name: self.name.clone(), fingerprint: self.fingerprint.clone() }
     }
 }
 
@@ -222,7 +222,7 @@ impl Store {
             return Ok(());
         }
         set_key(&mut tx, id, fingerprint).await?;
-        let caller = Caller::Principal { id, name };
+        let caller = Caller::Peer { id, name, fingerprint: fingerprint.into() };
         record(&mut tx, &caller, Event { subject: Some(fingerprint.into()), ..Event::new("peer_join") }).await?;
         tx.commit().await?;
         Ok(())
@@ -265,7 +265,7 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         let (id, name) = known.ok_or(Error::PeerUnknown)?;
-        Ok(self.acting_as(Caller::Principal { id, name }))
+        Ok(self.acting_as(Caller::Peer { id, name, fingerprint: fingerprint.into() }))
     }
 
     /// The hosts that this one calls.
@@ -281,13 +281,14 @@ impl Store {
     }
 
     /// Notes how an exchange with the peer ended.
-    pub async fn note_exchange(&self, peer: Uuid, error: Option<String>) -> Result<()> {
+    pub async fn note_exchange(&self, peer: &Peer, error: Option<String>) -> Result<()> {
         sqlx::query(
             "UPDATE peer SET last_error = $2, last_sync_at = CASE WHEN $2::text IS NULL THEN now() ELSE last_sync_at END \
-             WHERE principal_id = $1",
+             WHERE principal_id = $1 AND fingerprint = $3",
         )
-        .bind(peer)
+        .bind(peer.id)
         .bind(error)
+        .bind(&peer.fingerprint)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -423,7 +424,14 @@ impl Store {
             return Err(Error::invalid("page", "it holds something of another area"));
         }
         let mut tx = self.pool.begin().await?;
-        one_merge_at_a_time(&mut tx).await?;
+        // An import may take long. Waiting for it here would hold the connections that the agents need.
+        sqlx::query("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
+        let turn = one_merge_at_a_time(&mut tx).await;
+        match turn {
+            Err(Error::Database(error)) if is_lock_timeout(&error) => return Err(Error::Busy),
+            turn => turn?,
+        }
+        sqlx::query("SET LOCAL lock_timeout = 0").execute(&mut *tx).await?;
         self.require(&mut tx, area, Level::Write).await?;
         let read = lock_cursor(&mut tx, self.caller.id(), area).await?;
         // The beginning is always welcome: whoever starts there has found that our cursor means nothing to it.
@@ -488,7 +496,7 @@ impl Store {
         self.require_owner("sync_status").await?;
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query_as::<_, PeerRow>(
-            "SELECT a.id, a.name, a.revoked_at IS NOT NULL AS revoked, p.url, p.fingerprint IS NOT NULL AS joined, \
+            "SELECT a.id, a.name, a.revoked_at IS NOT NULL AS revoked, p.url, p.fingerprint, \
              p.code_expires_at > now() AS invited, \
              p.last_contact_at, p.last_sync_at, p.last_error \
              FROM peer p JOIN principal a ON a.id = p.principal_id ORDER BY a.name",
@@ -496,7 +504,9 @@ impl Store {
         .fetch_all(&mut *tx)
         .await?;
         let refused = sqlx::query_as::<_, Refused>(
-            "SELECT principal_id, memory_id, code, message, at FROM peer_refusal ORDER BY at, memory_id",
+            "SELECT f.principal_id, f.memory_id, f.code, f.message, f.at FROM peer_refusal f \
+             WHERE f.differs OR EXISTS (SELECT 1 FROM unnest(f.revisions) AS i (id) \
+             WHERE NOT EXISTS (SELECT 1 FROM revision r WHERE r.id = i.id)) ORDER BY f.at, f.memory_id",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -506,7 +516,7 @@ impl Store {
                 areas: self.area_statuses(&mut tx, &peer).await?,
                 name: peer.name,
                 url: peer.url,
-                state: match (peer.revoked, peer.joined, peer.invited) {
+                state: match (peer.revoked, peer.fingerprint.is_some(), peer.invited) {
                     (true, _, _) => "revoked",
                     (false, true, _) => "paired",
                     (false, false, Some(true)) => "waiting",
@@ -544,7 +554,11 @@ impl Store {
     }
 
     async fn area_statuses(&self, tx: &mut PgTransaction<'_>, peer: &PeerRow) -> Result<Vec<AreaStatus>> {
-        let as_peer = self.clone().acting_as(Caller::Principal { id: peer.id, name: peer.name.clone() });
+        let as_peer = self.clone().acting_as(Caller::Peer {
+            id: peer.id,
+            name: peer.name.clone(),
+            fingerprint: peer.fingerprint.clone().unwrap_or_default(),
+        });
         let rows = sqlx::query_as::<_, (String, i64, i64, i64)>(
             "SELECT area, read_seq, read_left, given_seq FROM peer_cursor WHERE principal_id = $1 ORDER BY area",
         )
@@ -601,7 +615,7 @@ struct PeerRow {
     name: String,
     revoked: bool,
     url: Option<String>,
-    joined: bool,
+    fingerprint: Option<String>,
     invited: Option<bool>,
     last_contact_at: Option<DateTime<Utc>>,
     last_sync_at: Option<DateTime<Utc>>,
@@ -679,48 +693,56 @@ async fn lock_cursor(tx: &mut PgTransaction<'_>, peer: Option<Uuid>, area: Area)
     Ok(cursor)
 }
 
-/// What was refused stays on the list until it is here, whatever else comes about the memory meanwhile.
+fn is_lock_timeout(error: &sqlx::Error) -> bool {
+    error.as_database_error().and_then(|error| error.code()).is_some_and(|code| code == "55P03")
+}
+
+/// Puts what was refused on the list. It counts until the revisions are here, whichever way they come; where a revision
+/// is here and differs, until the peer shows it again and it is the same.
 async fn note_refusal(
     tx: &mut PgTransaction<'_>,
     peer: Option<Uuid>,
     memory: &MemoryRecord,
     refused: Option<&Error>,
 ) -> Result<()> {
-    let before = sqlx::query_scalar::<_, Vec<Uuid>>(
-        "SELECT revisions FROM peer_refusal WHERE principal_id = $1 AND memory_id = $2",
+    let revisions: Vec<Uuid> = memory.revisions.iter().map(|revision| revision.revision).collect();
+    let Some(error) = refused else {
+        sqlx::query(
+            "DELETE FROM peer_refusal WHERE principal_id = $1 AND memory_id = $2 AND differs \
+             AND cardinality(revisions) > 0 AND revisions <@ $3",
+        )
+        .bind(peer)
+        .bind(memory.id)
+        .bind(&revisions)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(());
+    };
+    let before = sqlx::query_as::<_, (Vec<Uuid>, bool)>(
+        "SELECT revisions, differs FROM peer_refusal WHERE principal_id = $1 AND memory_id = $2",
     )
     .bind(peer)
     .bind(memory.id)
     .fetch_optional(&mut **tx)
     .await?;
-    if before.is_none() && refused.is_none() {
-        return Ok(());
-    }
-    let mut missing: BTreeSet<Uuid> = before.into_iter().flatten().collect();
-    if refused.is_some() {
-        missing.extend(memory.revisions.iter().map(|revision| revision.revision));
-    }
-    let missing: Vec<Uuid> = missing.into_iter().collect();
+    let (before, differed) = before.unwrap_or_default();
+    let all: BTreeSet<Uuid> = before.into_iter().chain(revisions.iter().copied()).collect();
     let here = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM revision WHERE id = ANY($1)")
-        .bind(&missing)
+        .bind(&revisions)
         .fetch_one(&mut **tx)
         .await?;
-    let settled = refused.is_none() && usize::try_from(here).is_ok_and(|here| here == missing.len());
-    if settled {
-        sqlx::query("DELETE FROM peer_refusal WHERE principal_id = $1 AND memory_id = $2")
-            .bind(peer)
-            .bind(memory.id)
-            .execute(&mut **tx)
-            .await?;
-    }
-    let Some(error) = refused else { return Ok(()) };
+    // With everything here, or without any revisions, nothing that arrives could settle it.
+    let all_here = usize::try_from(here).is_ok_and(|here| here == revisions.len());
+    let differs = differed || all_here || matches!(error, Error::RevisionDiffers(_));
     sqlx::query(
-        "INSERT INTO peer_refusal (principal_id, memory_id, revisions, code, message) VALUES ($1, $2, $3, $4, $5) \
-         ON CONFLICT (principal_id, memory_id) DO UPDATE SET revisions = $3, code = $4, message = $5, at = now()",
+        "INSERT INTO peer_refusal (principal_id, memory_id, revisions, differs, code, message) \
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (principal_id, memory_id) \
+         DO UPDATE SET revisions = $3, differs = $4, code = $5, message = $6, at = now()",
     )
     .bind(peer)
     .bind(memory.id)
-    .bind(&missing)
+    .bind(all.into_iter().collect::<Vec<_>>())
+    .bind(differs)
     .bind(error.code())
     .bind(error.to_string())
     .execute(&mut **tx)

@@ -659,13 +659,8 @@ async fn sync_now(store: &Store, only: Option<String>, full: bool) -> Result<Val
     let mut exchanged = serde_json::Map::new();
     let mut failed = Vec::new();
     for (peer, result) in peers.iter().zip(futures_util::future::join_all(calls).await) {
-        match result {
-            Ok(done) => {
-                failed.extend(done.failed.iter().map(|reason| format!("{}: {reason}", peer.name)));
-                exchanged.insert(peer.name.clone(), json!(done));
-            }
-            Err(error) => failed.push(format!("{}: {error}", peer.name)),
-        }
+        failed.extend(result.failed.iter().map(|reason| format!("{}: {reason}", peer.name)));
+        exchanged.insert(peer.name.clone(), json!(result));
     }
     // Without the model the search by words finds the new ones all the same.
     let meanings = store.reindex().await.ok();

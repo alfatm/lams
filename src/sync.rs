@@ -72,7 +72,7 @@ struct Join {
 pub struct Exchanged {
     pub received: Counts,
     pub sent: Counts,
-    /// Areas that did not get through. The others did.
+    /// What did not get through, and why. The rest did.
     pub failed: Vec<String>,
 }
 
@@ -98,76 +98,78 @@ pub async fn add(
     store.add_peer(name, url, key, area, level).await
 }
 
-/// Exchanges everything both sides allow. With `anew` it compares all there is, also what was refused before.
-pub async fn exchange(owner: &Store, directory: &Path, peer: &Peer, anew: bool) -> Result<Exchanged> {
-    let exchanged = try_exchange(owner, directory, peer, anew).await;
-    let error = match &exchanged {
-        Ok(Exchanged { failed, .. }) => Some(failed.join("; ")).filter(|failed| !failed.is_empty()),
-        Err(error) => Some(error.to_string()),
-    };
-    owner.note_exchange(peer.id, error).await?;
+/// Exchanges everything both sides allow, and tells what did not work. With `anew` it compares all there is, also what
+/// was refused before.
+pub async fn exchange(owner: &Store, directory: &Path, peer: &Peer, anew: bool) -> Exchanged {
+    let mut exchanged = Exchanged::default();
+    let ended = try_exchange(owner, directory, peer, anew, &mut exchanged).await;
+    exchanged.failed.extend(ended.err().map(|error| error.to_string()));
+    let error = Some(exchanged.failed.join("; ")).filter(|failed| !failed.is_empty());
+    let noted = owner.note_exchange(peer, error).await;
+    exchanged.failed.extend(noted.err().map(|error| error.to_string()));
     exchanged
 }
 
-async fn try_exchange(owner: &Store, directory: &Path, peer: &Peer, anew: bool) -> Result<Exchanged> {
-    let identity = &Identity::of(directory)?;
+/// An error in one area does not stop the others. The last one returned is what ended the exchange as a whole.
+async fn try_exchange(
+    owner: &Store,
+    directory: &Path,
+    peer: &Peer,
+    anew: bool,
+    exchanged: &mut Exchanged,
+) -> Result<()> {
+    let identity = Identity::of(directory)?;
+    let open = async || Line::open(&identity, &peer.url, &peer.fingerprint).await;
     let store = owner.clone().acting_as(peer.caller());
-    let mut line = Line::open(identity, &peer.url, &peer.fingerprint).await?;
+    let mut line = open().await?;
     let offers = store.readable().await?;
     let hello = async || {
         let (offers, read) = (offers.clone(), store.all_read_until().await?);
         Ok::<_, Error>(Hello { protocol: PROTOCOL, offers, read })
     };
     let welcome: Welcome = line.ask("/sync/hello", &hello().await?).await?;
-    let mut exchanged = Exchanged::default();
     let mut moved = false;
     for (area, end) in welcome.gives {
         let wanted = store.may_write(area).await?;
         let from = if anew { Cursor::default() } else { store.read_until(area).await? };
-        if wanted && from != end {
-            let carried = carry(Side::There(&mut line), Side::Here(&store), area, from).await;
-            let carried = exchanged.only_this_area(area, carried)?;
-            if let Some((received, _)) = carried {
-                exchanged.received += received;
-            }
-            moved = true;
+        if !wanted || from == end {
+            continue;
+        }
+        moved = true;
+        let received = &mut exchanged.received;
+        let carried = carry(Side::There(&mut line), Side::Here(&store), area, from, received).await;
+        if let Err(error) = carried {
+            exchanged.failed.push(format!("{}: {error}", String::from(area)));
+            // The answer of a page that took too long may still come, and it would be taken for the next one.
+            line = open().await?;
         }
     }
     for (area, read) in welcome.takes {
         // Only what was offered, whatever the other side answers.
-        let offered = offers.contains(&area);
+        if !offers.contains(&area) {
+            continue;
+        }
         let from = if anew { Cursor::default() } else { read };
-        let news = from != store.last_change(area).await?;
-        if offered && news {
-            let carried = carry(Side::Here(&store), Side::There(&mut line), area, from).await;
-            let carried = exchanged.only_this_area(area, carried)?;
-            if let Some((sent, until)) = carried {
-                exchanged.sent += sent;
-                store.note_given(area, until.seq).await?;
-            }
-        } else if offered {
+        let is_new = from != store.last_change(area).await?;
+        if !is_new {
             store.note_given(area, from.seq).await?;
+            continue;
+        }
+        let sent = &mut exchanged.sent;
+        let carried = carry(Side::Here(&store), Side::There(&mut line), area, from, sent).await;
+        match carried {
+            Ok(until) => store.note_given(area, until.seq).await?,
+            Err(error) => {
+                exchanged.failed.push(format!("{}: {error}", String::from(area)));
+                line = open().await?;
+            }
         }
     }
     if moved {
         // The other host learns how far we have got now, and not only at the next exchange.
         let _: Welcome = line.ask("/sync/hello", &hello().await?).await?;
     }
-    Ok(exchanged)
-}
-
-impl Exchanged {
-    /// What is wrong with one area does not stop the others, but without a line or a database there is no going on.
-    fn only_this_area<T>(&mut self, area: Area, carried: Result<T>) -> Result<Option<T>> {
-        match carried {
-            Ok(carried) => Ok(Some(carried)),
-            Err(error @ (Error::PeerUnreachable { .. } | Error::DatabaseUnavailable(_))) => Err(error),
-            Err(error) => {
-                self.failed.push(format!("{}: {error}", String::from(area)));
-                Ok(None)
-            }
-        }
-    }
+    Ok(())
 }
 
 enum Side<'a> {
@@ -193,14 +195,22 @@ impl Side<'_> {
     }
 }
 
-/// Page after page until there is nothing more. Stopped at any point, the next exchange goes on from there.
-async fn carry(mut from: Side<'_>, mut to: Side<'_>, area: Area, start: Cursor) -> Result<(Counts, Cursor)> {
+/// How often in a row an answer may be something else than progress, before it is taken for a fault of the other host.
+const SETBACKS_MAX: usize = 10;
+
+/// Page after page until there is nothing more; returns where that is. Stopped at any point, the next exchange goes on
+/// from there.
+async fn carry(mut from: Side<'_>, mut to: Side<'_>, area: Area, start: Cursor, counts: &mut Counts) -> Result<Cursor> {
     let strange = |reason: &str| Error::invalid("page", reason);
-    let mut counts = Counts::default();
+    let mut setbacks = 0;
     let mut whole = BTreeSet::new();
     let mut reached = start.clone();
     let mut next = Some(start);
     while let Some(after) = next {
+        setbacks += 1;
+        if setbacks > SETBACKS_MAX {
+            return Err(strange("the hosts do not agree where to go on"));
+        }
         let page = from.page(area, &after, &whole).await?;
         let Some(page) = page else {
             // The cursor is not of that log: one of the hosts was restored from a backup.
@@ -216,7 +226,8 @@ async fn carry(mut from: Side<'_>, mut to: Side<'_>, area: Area, start: Cursor) 
         let taken = to.take(&page).await?;
         next = match taken {
             Taken::Done(done) => {
-                counts += done;
+                *counts += done;
+                setbacks = 0;
                 whole.clear();
                 if page.left > 0 && page.until.seq <= after.seq {
                     return Err(strange("there is more, but it does not come"));
@@ -235,7 +246,7 @@ async fn carry(mut from: Side<'_>, mut to: Side<'_>, area: Area, start: Cursor) 
             Taken::Elsewhere(read) => Some(read),
         };
     }
-    Ok((counts, reached))
+    Ok(reached)
 }
 
 /// What the other hosts can ask of this one.
@@ -353,19 +364,20 @@ impl Turn {
 /// Calls every peer that has a URL, again and again, until nobody waits for what arrives.
 pub async fn keep_up(store: Arc<LazyStore>, directory: PathBuf, every: Duration, arrived: Sender<()>) {
     let mut turns: HashMap<Uuid, Turn> = HashMap::new();
-    let mut calls: JoinSet<(Uuid, Result<Exchanged>)> = JoinSet::new();
+    let mut calls: JoinSet<(Uuid, Exchanged)> = JoinSet::new();
     let mut ticks = tokio::time::interval(every.min(Duration::from_secs(5)));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while !arrived.is_closed() {
         ticks.tick().await;
         while let Some(ended) = calls.try_join_next() {
             let Ok((id, exchanged)) = ended else { continue };
-            if exchanged.as_ref().is_ok_and(|exchanged| exchanged.received.revisions > 0) {
+            if exchanged.received.revisions > 0 {
                 _ = arrived.try_send(());
             }
             let Some(turn) = turns.get_mut(&id) else { continue };
-            let is_done = exchanged.is_ok_and(|exchanged| exchanged.failed.is_empty());
-            turn.failures = if is_done { 0 } else { turn.failures + 1 };
+            if exchanged.failed.is_empty() {
+                turn.failures = 0;
+            }
             turn.due = Instant::now() + pause(every, turn.failures);
         }
         // Without the database there is nothing to exchange. The agents are told by their own calls.
@@ -376,6 +388,9 @@ pub async fn keep_up(store: Arc<LazyStore>, directory: PathBuf, every: Duration,
             if turn.has_come() {
                 let (owner, directory) = (owner.clone(), directory.clone());
                 let call = async move { (peer.id, exchange(&owner, &directory, &peer, false).await) };
+                // Until it says otherwise the call has failed.
+                turn.failures += 1;
+                turn.due = Instant::now() + pause(every, turn.failures);
                 turn.call = Some(calls.spawn(call));
             }
         }

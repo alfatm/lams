@@ -92,7 +92,7 @@ impl Store {
     fn author(&self, claimed: String) -> String {
         match &self.caller {
             Caller::Owner { .. } => claimed,
-            Caller::Principal { name, .. } => name.clone(),
+            Caller::Principal { name, .. } | Caller::Peer { name, .. } => name.clone(),
         }
     }
 

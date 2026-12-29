@@ -93,6 +93,10 @@ pub enum Error {
     PeerUnknown,
     #[error("the exchange is not complete: {}", failed.join("; "))]
     SyncIncomplete { failed: Vec<String>, exchanged: Value },
+    #[error("another import or exchange is storing memories at this moment; try again. Nothing was stored")]
+    Busy,
+    #[error("the revision {0} is here already with another content or history: one of the two was changed past LAMS")]
+    RevisionDiffers(Uuid),
     #[error("the pairing code is unknown, expired or used by another host; ask for a new one with `lams peer pair`")]
     PairingRefused,
     #[error(
@@ -176,6 +180,8 @@ impl Error {
             Self::PeerRefused { .. } => "peer_refused",
             Self::PeerUnknown => "peer_unknown",
             Self::SyncIncomplete { .. } => "sync_incomplete",
+            Self::Busy => "busy",
+            Self::RevisionDiffers(_) => "revision_differs",
             Self::PairingRefused => "pairing_refused",
             Self::ProtocolMismatch { .. } => "protocol_mismatch",
             Self::AuditBroken(_) => "audit_broken",

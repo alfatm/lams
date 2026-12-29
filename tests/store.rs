@@ -153,7 +153,8 @@ async fn with_itself(store: &Store, run: &str, area: Area) {
     assert!(matches!(peer.take(&page).await.unwrap(), Taken::Done(counts) if counts == Counts::default()));
     assert_eq!(peer.read_until(area).await.unwrap(), end);
     assert_eq!(peer.all_read_until().await.unwrap(), [(area, end.clone())]);
-    let mut refused = Page { memories: vec![page.memories[0].clone()], ..page };
+    let written = page.memories.iter().find(|memory| !memory.revisions.is_empty()).unwrap().clone();
+    let mut refused = Page { memories: vec![written], ..page };
     refused.memories[0].id = Uuid::new_v4();
     let taken = peer.take(&refused).await.unwrap();
     assert!(matches!(taken, Taken::Done(counts) if counts.refused == 1), "{taken:?}");
@@ -162,7 +163,7 @@ async fn with_itself(store: &Store, run: &str, area: Area) {
     assert!(peer.last_change(Area::Global).await.unwrap().seq >= 0);
     store.add_peer(&name, "https://host.example", &key, area, Level::Write).await.unwrap();
     let called = store.peers_to_call().await.unwrap().into_iter().find(|peer| peer.name == name).unwrap();
-    store.note_exchange(called.id, None).await.unwrap();
+    store.note_exchange(&called, None).await.unwrap();
     let status = store.sync_status().await.unwrap();
     let status = status.peers.iter().find(|peer| peer.name == name).unwrap();
     assert!(status.last_sync_at.is_some() && status.last_contact_at.is_some());
