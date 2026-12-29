@@ -16,6 +16,8 @@ use crate::config::{Access, Config, connect_options};
 use crate::store::Store;
 use crate::{Error, Result};
 
+const PORT: u16 = 5442;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Up {
     pub image: &'static str,
@@ -27,13 +29,16 @@ pub struct Up {
 }
 
 /// `url` is the known address of the database, if there is one. A new one is written to the configuration.
-pub async fn up(directory: &Path, url: Option<String>, port: u16, author: &str) -> Result<Up> {
+pub async fn up(directory: &Path, url: Option<String>, port: Option<u16>, author: &str) -> Result<Up> {
     let container = Container::find()?;
     container.check_compose().await?;
     let access =
         |url: &str| Ok::<_, Error>(Access { options: connect_options(Some(url))?, token: None, author: author.into() });
     match url {
-        Some(url) => again(&container, &url, &access(&url)?).await,
+        Some(url) => {
+            check_port(&url, port, "the address of the database")?;
+            again(&container, &url, &access(&url)?).await
+        }
         None => {
             let url = first_url(&container, directory, port).await?;
             let done = first(&container, &url, &access(&url)?).await?;
@@ -44,11 +49,17 @@ pub async fn up(directory: &Path, url: Option<String>, port: u16, author: &str) 
 }
 
 /// The address of a new database, or of one whose first start did not get through.
-async fn first_url(container: &Container, directory: &Path, port: u16) -> Result<String> {
+async fn first_url(container: &Container, directory: &Path, port: Option<u16>) -> Result<String> {
     let begun = Config::starting(directory)?.database_url;
     if let Some(url) = begun {
+        check_port(
+            &url,
+            port,
+            &format!("{}, where the first start left it", Config::starting_path(directory).display()),
+        )?;
         return Ok(url);
     }
+    let port = port.unwrap_or(PORT);
     let volume = container.has_volume().await?;
     if volume {
         return Err(Error::invalid(
@@ -74,6 +85,8 @@ async fn first(container: &Container, url: &str, access: &Access) -> Result<Up> 
         // It was cut short after this.
         Ok(_) => {}
         Err(Error::NotInitialized) => Store::init(&access.options).await?,
+        // Or in the middle of making the schema.
+        Err(Error::SchemaOutdated) => Store::migrate(&access.options).await?,
         Err(error) => return Err(error),
     }
     Ok(Up { image: Container::pinned_image(), initialized: true, migrated: false, backup: None })
@@ -120,6 +133,17 @@ async fn wait(options: &PgConnectOptions) -> Result<()> {
         answer = Store::reach(options).await;
     }
     answer
+}
+
+/// A port that is ignored would be looked for in vain.
+fn check_port(url: &str, port: Option<u16>, place: &str) -> Result<()> {
+    let (_, present) = of_container(url)?;
+    match port {
+        Some(port) if port != present => {
+            Err(Error::invalid("port", format!("the database is on {present} already; change it in {place}")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The container takes its password and port from the one address that is kept.

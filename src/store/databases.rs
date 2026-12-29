@@ -10,6 +10,8 @@ use super::{Store, connect};
 use crate::{Error, Result};
 
 /// What the name of the database goes on with, for those that a backup and a restore make beside it.
+/// Out of the way of a restore that is not through yet.
+pub(crate) const ASIDE: &str = "_aside_";
 pub(crate) const REPLACED: &str = "_replaced_";
 pub(crate) const RESTORED: &str = "_restored_";
 pub(crate) const CHECKED: &str = "_check_";
@@ -23,9 +25,12 @@ fn quoted(options: &PgConnectOptions) -> String {
     format!("\"{}\"", name(options).replace('"', "\"\""))
 }
 
+/// Every server has it, and nobody keeps memories there.
+const MAINTENANCE: &str = "postgres";
+
 /// Not `template1`: while somebody is connected to it, nobody can make a database.
 async fn beside(options: &PgConnectOptions) -> Result<PgConnection> {
-    connect(&options.clone().database("postgres")).await
+    connect(&options.clone().database(MAINTENANCE)).await
 }
 
 async fn exists(connection: &mut PgConnection, options: &PgConnectOptions) -> Result<bool> {
@@ -55,8 +60,12 @@ async fn remains(
 
 /// Why there is no database: a restore that was cut short leaves it under another name.
 pub(super) async fn missing(options: &PgConnectOptions) -> Error {
-    let left = async { remains(&mut beside(options).await?, options, &[REPLACED]).await };
-    let left = left.await.ok().and_then(|mut left| left.pop());
+    let left = if name(options) == MAINTENANCE {
+        None
+    } else {
+        let left = async { remains(&mut beside(options).await?, options, &[ASIDE]).await };
+        left.await.ok().and_then(|mut left| left.pop())
+    };
     Error::DatabaseMissing { name: name(options).into(), left }
 }
 
@@ -78,7 +87,7 @@ impl Store {
     /// Databases that a backup or a restore has left beside this one.
     pub async fn left_beside(options: &PgConnectOptions) -> Result<Vec<String>> {
         let mut connection = beside(options).await?;
-        let left = remains(&mut connection, options, &[REPLACED, RESTORED, CHECKED]).await?;
+        let left = remains(&mut connection, options, &[ASIDE, REPLACED, RESTORED, CHECKED]).await?;
         connection.close().await?;
         Ok(left)
     }

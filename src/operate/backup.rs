@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::container::{Container, login};
 use crate::store::Store;
 use crate::store::audit::Verified;
-use crate::store::databases::{CHECKED, REPLACED, RESTORED};
+use crate::store::databases::{ASIDE, CHECKED, REPLACED, RESTORED};
 use crate::store::removals::Removals;
 use crate::{Error, Result};
 
@@ -126,30 +126,42 @@ pub async fn restore(container: &Container, options: &PgConnectOptions, file: &P
 }
 
 async fn replace(options: &PgConnectOptions, new: &PgConnectOptions) -> Result<Restored> {
-    let old = beside(options, REPLACED);
+    let old = beside(options, ASIDE);
+    let backup = Store::verify_at(new, None).await?;
     // From here on nobody writes into it, so nothing forgotten in the last moment is missed.
     let had_one = Store::rename_database(options, &old).await?;
     let finished = async {
         let (forgotten, not_repeated) = if had_one {
-            let removals = Removals::read(&old).await;
-            (removals.repeat(new).await?, removals.unread)
+            let removals = Removals::read(&old, &backup).await;
+            removals.repeat(new).await?
         } else {
             (0, vec!["everything: there was no database to read it from".into()])
         };
         let verified = Store::verify_at(new, None).await?;
         Store::rename_database(new, options).await?;
-        let replaced = had_one.then(|| old.get_database().map(str::to_owned)).flatten();
-        Ok(Restored { verified, forgotten, not_repeated, replaced })
+        Ok(Restored { verified, forgotten, not_repeated, replaced: None })
     };
     let finished = finished.await;
-    if finished.is_err() && had_one {
-        let back = Store::rename_database(&old, options).await;
-        if back.is_err() {
-            // Tells under which name it is.
-            Store::reach(options).await?;
+    if !had_one {
+        return finished;
+    }
+    match finished {
+        Ok(mut restored) => {
+            // Its name says that it is not needed any more. Under the other one it is as good.
+            let kept = beside(options, REPLACED);
+            let renamed = Store::rename_database(&old, &kept).await;
+            restored.replaced = if renamed.is_ok() { &kept } else { &old }.get_database().map(str::to_owned);
+            Ok(restored)
+        }
+        Err(error) => {
+            let back = Store::rename_database(&old, options).await;
+            if back.is_err() {
+                // Tells under which name it is.
+                Store::reach(options).await?;
+            }
+            Err(error)
         }
     }
-    finished
 }
 
 async fn load(container: &Container, into: &PgConnectOptions, file: &Path) -> Result<()> {

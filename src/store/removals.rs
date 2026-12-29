@@ -6,27 +6,25 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::{FromRow, PgConnection};
 use uuid::Uuid;
 
-use super::audit::Event;
+use super::audit::{Event, Verified};
 use super::{Store, connect, transfer};
-use crate::Result;
-use crate::archive::{Archive, MemoryRecord};
+use crate::archive::{Archive, MemoryRecord, ProjectRecord};
+use crate::{Error, Result};
 
-/// Each part is read on its own: the database may be replaced because it is damaged.
+/// Each part is read on its own: the database may be replaced because it is damaged. What is `None` could not be read.
 #[derive(Debug, Default)]
 pub(crate) struct Removals {
-    forgotten: Archive,
+    projects: Option<Vec<ProjectRecord>>,
+    forgotten: Option<Vec<MemoryRecord>>,
     /// Records of the quarantine that the owner has dropped.
-    dropped: Vec<Uuid>,
-    access: Access,
-    /// The parts that could not be read, and why.
-    pub unread: Vec<String>,
-}
-
-#[derive(Debug, Default)]
-struct Access {
-    principals: Vec<PrincipalRow>,
-    grants: Vec<(String, String, String)>,
-    peers: Vec<PeerRow>,
+    dropped: Option<Vec<String>>,
+    /// The database that is replaced has gone on from the backup: its rights are the later ones.
+    goes_on: bool,
+    principals: Option<Vec<PrincipalRow>>,
+    grants: Option<Vec<(String, String, String)>>,
+    peers: Option<Vec<PeerRow>>,
+    /// What could not be read or done, and why.
+    failed: Vec<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -48,159 +46,187 @@ struct PeerRow {
 }
 
 impl Removals {
-    pub(crate) async fn read(old: &PgConnectOptions) -> Self {
+    /// `backup` is the end of the log in the backup.
+    pub(crate) async fn read(old: &PgConnectOptions, backup: &Verified) -> Self {
         let mut removals = Self::default();
+        let verified = Store::verify_at(old, None).await;
+        if let Err(error) = verified {
+            let doubt =
+                "the replaced database is damaged, something forgotten or revoked in it can have gone unnoticed";
+            removals.failed.push(format!("{doubt}: {error}"));
+        }
         let connection = connect(old).await;
         let mut connection = match connection {
             Ok(connection) => connection,
             Err(error) => {
-                removals.unread.push(format!("everything: {error}"));
+                removals.failed.push(format!("everything: {error}"));
                 return removals;
             }
         };
-        let forgotten = forgotten(&mut connection).await;
+        let old = &mut connection;
+        let projects = transfer::project_records(old).await;
+        removals.projects = removals.told("projects", projects);
+        let forgotten = forgotten(old).await;
         removals.forgotten = removals.told("forgotten memories", forgotten);
-        let dropped = dropped(&mut connection).await;
+        let dropped = sqlx::query_scalar("SELECT subject FROM audit WHERE action = 'quarantine_drop'");
+        let dropped = dropped.fetch_all(&mut *old).await.map_err(Error::from);
         removals.dropped = removals.told("records dropped from the quarantine", dropped);
-        let access = access(&mut connection).await;
-        removals.access = removals.told("principals, other hosts and their rights", access);
+        let principals =
+            sqlx::query_as("SELECT id, name, token_hash, created_at, revoked_at FROM principal ORDER BY name");
+        let principals = principals.fetch_all(&mut *old).await.map_err(Error::from);
+        removals.principals = removals.told("principals", principals);
+        let goes_on = goes_on(old, backup).await;
+        removals.goes_on = removals.told("whether it has gone on from the backup", goes_on).unwrap_or_default();
+        if !removals.goes_on {
+            let reason = "the replaced database has not gone on from this backup, so they are those of the backup";
+            removals.failed.push(format!("rights and keys of other hosts, except for who was revoked: {reason}"));
+            return removals;
+        }
+        let grants = sqlx::query_as(
+            "SELECT p.name, g.area, g.level FROM access_grant g JOIN principal p ON p.id = g.principal_id",
+        );
+        let grants = grants.fetch_all(&mut *old).await.map_err(Error::from);
+        removals.grants = removals.told("rights", grants);
+        let peers = sqlx::query_as(
+            "SELECT p.name, e.fingerprint, e.url, e.code_hash, e.code_expires_at \
+             FROM peer e JOIN principal p ON p.id = e.principal_id",
+        );
+        let peers = peers.fetch_all(old).await.map_err(Error::from);
+        removals.peers = removals.told("other hosts", peers);
         removals
     }
 
-    fn told<T: Default>(&mut self, what: &str, part: Result<T>) -> T {
-        part.unwrap_or_else(|error| {
-            self.unread.push(format!("{what}: {error}"));
-            T::default()
-        })
+    fn told<T>(&mut self, what: &str, part: Result<T>) -> Option<T> {
+        part.inspect_err(|error| self.failed.push(format!("{what}: {error}"))).ok()
     }
 
-    /// Returns how many memories were forgotten again.
-    pub(crate) async fn repeat(&self, new: &PgConnectOptions) -> Result<usize> {
+    /// Returns how many memories were forgotten again, and what could not be repeated.
+    pub(crate) async fn repeat(self, new: &PgConnectOptions) -> Result<(usize, Vec<String>)> {
         let store = Store::open(new.clone()).await?;
         let repeated = self.repeat_in(&store).await;
         store.pool.close().await;
         repeated
     }
 
-    async fn repeat_in(&self, new: &Store) -> Result<usize> {
-        let forgotten = new.import(&self.forgotten, false).await?.forgotten;
+    async fn repeat_in(mut self, new: &Store) -> Result<(usize, Vec<String>)> {
+        // With the projects: they may be newer than the backup too.
+        let (projects, memories) = (self.projects.take(), self.forgotten.take());
+        let archive = Archive { projects: projects.unwrap_or_default(), memories: memories.unwrap_or_default() };
+        let imported = new.import(&archive, false).await?;
+        let refused = imported.refused.iter().map(|refused| format!("{}: {}", refused.id, refused.message));
+        self.failed.extend(refused);
         let mut tx = new.pool.begin().await?;
-        sqlx::query("UPDATE quarantine SET record = NULL WHERE id = ANY($1)")
-            .bind(&self.dropped)
+        sqlx::query("UPDATE quarantine SET record = NULL WHERE id::text = ANY($1)")
+            .bind(self.dropped.take().unwrap_or_default())
             .execute(&mut *tx)
             .await?;
-        take_over(&mut tx, &self.access).await?;
         new.record_all(&mut tx, [Event::new("restore")]).await?;
         tx.commit().await?;
-        Ok(forgotten)
+        let access = self.take_access(new).await;
+        match access {
+            Ok(()) => {}
+            // Rows that contradict each other. The disk or the server would be another matter.
+            Err(Error::Database(error)) if is_contradiction(&error) => {
+                self.failed.push(format!("principals, rights and other hosts: {error}"));
+            }
+            Err(error) => return Err(error),
+        }
+        Ok((imported.forgotten, self.failed))
+    }
+
+    /// Who may do what stays as it was a moment ago, not as it was at the time of the backup.
+    async fn take_access(&self, new: &Store) -> Result<()> {
+        let mut tx = new.pool.begin().await?;
+        let principals = self.principals.as_deref().unwrap_or_default();
+        if !self.goes_on {
+            let revoked = principals.iter().filter(|known| known.revoked_at.is_some());
+            sqlx::query("UPDATE principal SET revoked_at = now() WHERE revoked_at IS NULL AND name = ANY($1)")
+                .bind(revoked.map(|known| known.name.clone()).collect::<Vec<_>>())
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        for principal in principals {
+            sqlx::query(
+                "INSERT INTO principal (id, name, token_hash, created_at, revoked_at) VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (name) DO UPDATE SET token_hash = EXCLUDED.token_hash, revoked_at = EXCLUDED.revoked_at",
+            )
+            .bind(principal.id)
+            .bind(&principal.name)
+            .bind(&principal.token_hash)
+            .bind(principal.created_at)
+            .bind(principal.revoked_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(peers) = &self.peers {
+            // First free every key: two hosts can have changed places.
+            sqlx::query("UPDATE peer SET fingerprint = NULL, code_hash = NULL").execute(&mut *tx).await?;
+            for peer in peers {
+                put_peer(&mut tx, peer).await?;
+            }
+        }
+        if let Some(grants) = &self.grants {
+            sqlx::query("DELETE FROM access_grant").execute(&mut *tx).await?;
+            for (name, area, level) in grants {
+                sqlx::query(
+                    "INSERT INTO access_grant (principal_id, area, level) \
+                     SELECT id, $2, $3 FROM principal WHERE name = $1",
+                )
+                .bind(name)
+                .bind(area)
+                .bind(level)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 }
 
+fn is_contradiction(error: &sqlx::Error) -> bool {
+    error.as_database_error().and_then(|error| error.code()).is_some_and(|code| code.starts_with("23"))
+}
+
+async fn put_peer(new: &mut PgConnection, peer: &PeerRow) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO peer (principal_id, fingerprint, url, code_hash, code_expires_at) \
+         SELECT id, $2, $3, $4, $5 FROM principal WHERE name = $1 \
+         ON CONFLICT (principal_id) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, url = EXCLUDED.url, \
+         code_hash = EXCLUDED.code_hash, code_expires_at = EXCLUDED.code_expires_at",
+    )
+    .bind(&peer.name)
+    .bind(&peer.fingerprint)
+    .bind(&peer.url)
+    .bind(&peer.code_hash)
+    .bind(peer.code_expires_at)
+    .execute(new)
+    .await?;
+    Ok(())
+}
+
+/// Whether the end of the backup's log is a place in this one. Numbers come again, hashes do not.
+async fn goes_on(old: &mut PgConnection, backup: &Verified) -> Result<bool> {
+    let goes_on = sqlx::query_scalar("SELECT $1 = '' OR EXISTS (SELECT 1 FROM audit WHERE hash = $1)")
+        .bind(&backup.head)
+        .fetch_one(old)
+        .await?;
+    Ok(goes_on)
+}
+
 /// Only the tombstones: a damaged text must not keep the forgotten ones from being found.
-async fn forgotten(old: &mut PgConnection) -> Result<Archive> {
+async fn forgotten(old: &mut PgConnection) -> Result<Vec<MemoryRecord>> {
     type Row = (Uuid, Option<Uuid>, String, Option<String>, DateTime<Utc>, Option<DateTime<Utc>>);
     let rows = sqlx::query_as::<_, Row>(
         "SELECT id, project_id, scope, scope_key, created_at, forgotten_at FROM memory WHERE forgotten_at IS NOT NULL",
     )
-    .fetch_all(&mut *old)
+    .fetch_all(old)
     .await?;
     let memories = rows.into_iter().map(|(id, project_id, scope, scope_key, created_at, forgotten_at)| {
         let revisions = Vec::new();
         MemoryRecord { id, project_id, scope, scope_key, created_at, forgotten_at, revisions }
     });
-    // With the projects: they may be newer than the backup too.
-    Ok(Archive { memories: memories.collect(), projects: transfer::project_records(old).await? })
-}
-
-/// An accepted record is settled as well, but its memory is there. It waits again after a restore, or it would be lost.
-async fn dropped(old: &mut PgConnection) -> Result<Vec<Uuid>> {
-    let dropped = sqlx::query_scalar(
-        "SELECT id FROM quarantine q WHERE record IS NULL \
-         AND NOT EXISTS (SELECT 1 FROM memory m WHERE m.id = q.memory_id)",
-    )
-    .fetch_all(old)
-    .await?;
-    Ok(dropped)
-}
-
-async fn access(old: &mut PgConnection) -> Result<Access> {
-    let principals = sqlx::query_as("SELECT id, name, token_hash, created_at, revoked_at FROM principal ORDER BY name")
-        .fetch_all(&mut *old)
-        .await?;
-    let grants =
-        sqlx::query_as("SELECT p.name, g.area, g.level FROM access_grant g JOIN principal p ON p.id = g.principal_id")
-            .fetch_all(&mut *old)
-            .await?;
-    let peers = sqlx::query_as(
-        "SELECT p.name, e.fingerprint, e.url, e.code_hash, e.code_expires_at \
-         FROM peer e JOIN principal p ON p.id = e.principal_id",
-    )
-    .fetch_all(old)
-    .await?;
-    Ok(Access { principals, grants, peers })
-}
-
-/// Who may do what stays as it was a moment ago, not as it was at the time of the backup. A principal that only the
-/// backup knows keeps its rights: principals are never deleted, so this is another database, which says nothing of it.
-async fn take_over(new: &mut PgConnection, access: &Access) -> Result<()> {
-    let names: Vec<String> = access.principals.iter().map(|principal| principal.name.clone()).collect();
-    let tokens: Vec<&String> = access.principals.iter().filter_map(|known| known.token_hash.as_ref()).collect();
-    let keys: Vec<&String> = access.peers.iter().filter_map(|peer| peer.fingerprint.as_ref()).collect();
-    // First free every key: one host can have had another name.
-    sqlx::query(
-        "UPDATE peer SET fingerprint = NULL, url = NULL, code_hash = NULL WHERE fingerprint = ANY($2) \
-         OR principal_id IN (SELECT id FROM principal WHERE name = ANY($1))",
-    )
-    .bind(&names)
-    .bind(keys)
-    .execute(&mut *new)
-    .await?;
-    sqlx::query("UPDATE principal SET token_hash = NULL WHERE name = ANY($1) OR token_hash = ANY($2)")
-        .bind(&names)
-        .bind(tokens)
-        .execute(&mut *new)
-        .await?;
-    sqlx::query("DELETE FROM access_grant WHERE principal_id IN (SELECT id FROM principal WHERE name = ANY($1))")
-        .bind(&names)
-        .execute(&mut *new)
-        .await?;
-    for principal in &access.principals {
-        sqlx::query(
-            "INSERT INTO principal (id, name, token_hash, created_at, revoked_at) VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (name) DO UPDATE SET token_hash = EXCLUDED.token_hash, revoked_at = EXCLUDED.revoked_at",
-        )
-        .bind(principal.id)
-        .bind(&principal.name)
-        .bind(&principal.token_hash)
-        .bind(principal.created_at)
-        .bind(principal.revoked_at)
-        .execute(&mut *new)
-        .await?;
-    }
-    for (name, area, level) in &access.grants {
-        sqlx::query(
-            "INSERT INTO access_grant (principal_id, area, level) SELECT id, $2, $3 FROM principal WHERE name = $1",
-        )
-        .bind(name)
-        .bind(area)
-        .bind(level)
-        .execute(&mut *new)
-        .await?;
-    }
-    for peer in &access.peers {
-        sqlx::query(
-            "INSERT INTO peer (principal_id, fingerprint, url, code_hash, code_expires_at) \
-             SELECT id, $2, $3, $4, $5 FROM principal WHERE name = $1 \
-             ON CONFLICT (principal_id) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, url = EXCLUDED.url, \
-             code_hash = EXCLUDED.code_hash, code_expires_at = EXCLUDED.code_expires_at",
-        )
-        .bind(&peer.name)
-        .bind(&peer.fingerprint)
-        .bind(&peer.url)
-        .bind(&peer.code_hash)
-        .bind(peer.code_expires_at)
-        .execute(&mut *new)
-        .await?;
-    }
-    Ok(())
+    Ok(memories.collect())
 }

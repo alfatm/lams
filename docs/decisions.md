@@ -266,6 +266,8 @@ owner drops it.
   would also bring back a secret.
 - **Who may do what is not restored at all.** Tokens, rights and the keys of other hosts are taken from the present
   database. A backup of them could only let somebody in who was shut out since, or shut out somebody who was let in.
+  Only when the present database has not gone on from this backup, as after a loss, are those of the backup the later ones.
+  Then it keeps them, and whoever was revoked on either side stays revoked.
 - **Edits are not.** Whoever restores wants the state of the backup, and `replaced` has the rest.
 - **What the present database cannot tell** is named in the answer, and the restore goes on. Unreadable data is the main
   reason to restore. Tombstones and rights are read on their own, so a damaged text does not hide them.

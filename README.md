@@ -86,7 +86,7 @@ lams restore <file>
 | Restoring | agents are cut off for a moment. A file that is damaged or does not fit changes nothing |
 | Forgotten since the backup | stays forgotten |
 | Tokens, rights, other hosts | stay as they are now. Nobody gets back in with an old token, key or right |
-| `not_repeated` | what of these two the present database could not tell, because it is damaged or gone. As much as the backup knew is back then: look at `lams principal list` |
+| `not_repeated` | what of these two the present database could not tell, because it is damaged, gone, or older than the backup. As much as the backup knew is back then: look at `lams principal list` |
 | The database from before | stays beside as `replaced`, with every text in it, until you drop it: `docker exec lams-pgrust-1 dropdb -U lams <name>` |
 | Cut short in the middle | every command answers `database_missing` and names the database that has everything, and how to bring it back. Nothing is lost |
 | Old files | nothing deletes them, and a memory that you forget stays in the older ones |

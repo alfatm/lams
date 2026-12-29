@@ -55,6 +55,29 @@ async fn a_restored_backup_has_everything_but_what_was_forgotten_and_revoked_sin
     assert_eq!(former.get(kept.id).await.unwrap().current[0].revision, revised.revision);
 }
 
+#[tokio::test]
+async fn a_newer_backup_over_an_older_database_keeps_its_own_rights() {
+    let (options, store) = database().await;
+    let container = Container::find().unwrap();
+    for name in ["stolen", "gone"] {
+        store.enroll(name, &format!("lams_{}", name.repeat(9)), Some((Area::All, Level::Read))).await.unwrap();
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (older, newer) = (directory.path().join("1.dump"), directory.path().join("2.dump"));
+    backup(&container, &options, Some(older.clone())).await.unwrap();
+    store.revoke("stolen").await.unwrap();
+    backup(&container, &options, Some(newer.clone())).await.unwrap();
+    restore(&container, &options, &older).await.unwrap();
+    // As if everything since the older backup had been lost: the database no longer knows of the revocation.
+    let sql_all = "UPDATE principal SET revoked_at = NULL";
+    sqlx::query(sql_all).execute(&mut sql(&options).await).await.unwrap();
+    Store::open(options.clone()).await.unwrap().revoke("gone").await.unwrap();
+    let restored = restore(&container, &options, &newer).await.unwrap();
+    assert!(restored.not_repeated[0].contains("has not gone on"), "{:?}", restored.not_repeated);
+    let now = Store::open(options.clone()).await.unwrap().principals().await.unwrap();
+    assert!(now.iter().all(|principal| principal.revoked), "{now:?}");
+}
+
 /// Also when the texts of the present database can no longer be read, which is a reason to restore.
 #[tokio::test]
 async fn rights_and_removals_stay_as_they_were_before_the_restore() {
@@ -87,7 +110,9 @@ async fn rights_and_removals_stay_as_they_were_before_the_restore() {
     sqlx::query("UPDATE revision SET source = '[]'").execute(&mut sql(&options).await).await.unwrap();
 
     let restored = restore(&container, &options, &file).await.unwrap();
-    assert_eq!((restored.forgotten, restored.not_repeated), (1, vec![]));
+    assert_eq!(restored.forgotten, 1);
+    // It says that it is damaged.
+    assert!(matches!(&restored.not_repeated[..], [one] if one.contains("damaged")), "{:?}", restored.not_repeated);
     let now = Store::open(options.clone()).await.unwrap();
     let grants: Vec<(String, String, String)> = now
         .principals()
@@ -118,7 +143,7 @@ async fn a_restore_that_was_cut_short_is_not_taken_for_an_empty_start() {
     store.forget(doomed.id, &[doomed.revision]).await.unwrap();
     drop(store);
     let name = options.get_database().unwrap().to_owned();
-    let left = format!("{name}_replaced_270101000000_abcd");
+    let left = format!("{name}_aside_270101000000_abcd");
     let mut beside = sql(&options.clone().database("postgres")).await;
     let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1";
     sqlx::query(end).bind(&name).execute(&mut beside).await.unwrap();

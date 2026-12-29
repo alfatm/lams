@@ -145,7 +145,8 @@ impl Store {
         self.require_owner("quarantine_drop").await?;
         let mut tx = self.pool.begin().await?;
         let memory = settle(&mut tx, id).await?;
-        let event = Event { memory: Some(memory), ..Event::new("quarantine_drop") };
+        // By its id a restore knows which record it was: one memory can have several.
+        let event = Event { memory: Some(memory), subject: Some(id.to_string()), ..Event::new("quarantine_drop") };
         self.record_all(&mut tx, [event]).await?;
         tx.commit().await?;
         Ok(())

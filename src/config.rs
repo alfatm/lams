@@ -42,7 +42,11 @@ impl Config {
 
     /// Of a first start that did not get through.
     pub fn starting(directory: &Path) -> Result<Self> {
-        Self::read_from(&directory.join(STARTING))
+        Self::read_from(&Self::starting_path(directory))
+    }
+
+    pub fn starting_path(directory: &Path) -> PathBuf {
+        directory.join(STARTING)
     }
 
     fn read_from(path: &Path) -> Result<Self> {
@@ -57,7 +61,7 @@ impl Config {
         if settled.exists() {
             return Err(invalid(&settled, "it is here already, without a database_url; add it"));
         }
-        let path = directory.join(STARTING);
+        let path = Self::starting_path(directory);
         let text = serde_json::to_string_pretty(self).expect("plain fields");
         let written =
             write_new(directory, &path, &format!("{text}\n")).map_err(|error| invalid(&path, &error.to_string()))?;
@@ -66,7 +70,7 @@ impl Config {
 
     /// The first start is through: from now on these are the settings.
     pub fn started(directory: &Path) -> Result<()> {
-        let (from, to) = (directory.join(STARTING), directory.join("config.json"));
+        let (from, to) = (Self::starting_path(directory), directory.join("config.json"));
         std::fs::rename(from, &to).map_err(|error| invalid(&to, &error.to_string()))
     }
 }

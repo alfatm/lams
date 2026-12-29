@@ -60,9 +60,9 @@ struct Settings {
 enum Command {
     /// Start the database in its container, and prepare it when it is the first time. Also after an upgrade of lams
     Up {
-        /// Where a new database listens on this host
-        #[arg(long, default_value_t = 5442)]
-        port: u16,
+        /// Where a new database listens on this host; 5442 without it
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Look at everything LAMS needs, and tell what to do. Changes nothing
     Doctor,
