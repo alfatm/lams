@@ -72,7 +72,9 @@ impl Store {
             Schema::Behind => return Err(Error::SchemaOutdated),
         }
         connection.close().await?;
-        let pool = PgPoolOptions::new().max_connections(8).acquire_timeout(CONNECT_TIMEOUT).connect_lazy_with(options);
+        // pgrust 0.3 keeps some memory of every connection for good, so none is replaced for its age alone.
+        let pool = PgPoolOptions::new().max_connections(8).acquire_timeout(CONNECT_TIMEOUT).max_lifetime(None);
+        let pool = pool.connect_lazy_with(options);
         let caller = Caller::Owner { name: "owner".into() };
         Ok(Self { pool, model: Err("no model was loaded".into()), caller })
     }

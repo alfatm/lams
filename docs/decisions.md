@@ -10,6 +10,9 @@ LAMS refuses to talk to any other server, PostgreSQL included. One database mean
   export of some hundred rows fails there with `pull adapter overflow`, on a plain read of a whole table.
 - **Cost:** pgrust is young. A plan it cannot run is an error, and plans change as the data grows. So statements stay
   short, and each one is tested under every planner setting.
+- **Cost:** 0.3 keeps about 120 KiB of every connection that did some work, until it is restarted; 0.4-beta does not
+  seem to. LAMS therefore keeps its connections, and `lams doctor` warns above 2 GiB. Every command on the command line
+  is a connection of its own.
 - **Upgrade:** the tests also run against the candidate image (`LAMS_PGRUST_IMAGE`).
 
 ## Memory is in English

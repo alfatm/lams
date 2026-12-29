@@ -229,6 +229,7 @@ async fn the_doctor_names_what_is_missing() {
         ("database", "ok"),
         ("audit", "ok"),
         ("disk", "ok"),
+        ("memory", "ok"),
         ("model", "warning"),
         ("meanings", "warning"),
         ("backup", "warning"),

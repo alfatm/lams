@@ -15,6 +15,8 @@ use crate::store::Store;
 const BACKUP_AGE_MAX: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Below this the database may stop in the middle of a write.
 const FREE_MIN_KIB: u64 = 1024 * 1024;
+/// A new database takes about 0.4 GiB, and pgrust 0.3 grows with every connection it has had.
+const MEMORY_MAX: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,6 +42,7 @@ fn check(name: &'static str, verdict: Verdict, detail: impl Into<String>) -> Che
 pub async fn examine(directory: &Path, access: Result<Access>) -> Vec<Check> {
     let mut checks = vec![container().await];
     checks.extend(free_space().await);
+    checks.extend(memory_used().await);
     if let Ok(access) = &access {
         checks.extend(left_beside(access).await);
     }
@@ -101,6 +104,18 @@ async fn free_space() -> Option<Check> {
     let free: u64 = said.lines().last()?.split_whitespace().nth(3)?.parse().ok()?;
     let detail = format!("{} MiB are free for the database", free / 1024);
     Some(check("disk", if free < FREE_MIN_KIB { Verdict::Error } else { Verdict::Ok }, detail))
+}
+
+async fn memory_used() -> Option<Check> {
+    let said = Container::find().ok()?.exec(&["cat", "/sys/fs/cgroup/memory.stat"], None, None).await.ok()?;
+    let used: u64 = said.lines().find_map(|line| line.strip_prefix("anon "))?.trim().parse().ok()?;
+    let detail = format!("the database holds {} MiB", used / 1024 / 1024);
+    Some(if used > MEMORY_MAX {
+        let advice = "it never gives back what past connections took; restart its container when no agent is at work";
+        check("memory", Verdict::Warning, format!("{detail}; {advice}"))
+    } else {
+        check("memory", Verdict::Ok, detail)
+    })
 }
 
 /// They hold every text in full, also those that were forgotten since.
