@@ -360,7 +360,8 @@ search.
 `just deny` checks the dependencies, `just dist` builds the archive of a release: the same commit gives the same bytes.
 `scripts/check-install.sh <lams>` installs, damages and restores it as on a new host. `scripts/check-failures.sh <lams>`
 cuts the power and fills the disk.
-[docs/decisions.md](docs/decisions.md) has the reasons behind the design.
+[docs/decisions.md](docs/decisions.md) has the reasons behind the design, [docs/benchmarks.md](docs/benchmarks.md) the
+figures, also beside Leteo and MemHouse.
 
 ## License
 

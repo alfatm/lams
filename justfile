@@ -3,7 +3,7 @@ check:
     cargo fmt --check
     cargo clippy --all-targets --locked -- -D warnings
     cargo nextest run --lib --locked
-    shellcheck scripts/*.sh probes/pgrust/*.sh
+    shellcheck scripts/*.sh bench/*.sh probes/pgrust/*.sh
 
 # How well the search finds, by words and by meaning. Needs `lams model install`.
 eval:
