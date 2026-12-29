@@ -20,6 +20,7 @@ use crate::project::{self, Place, Project};
 use crate::{Error, Result, gate, words};
 
 pub mod audit;
+mod databases;
 pub mod principals;
 pub mod quarantine;
 pub mod search;

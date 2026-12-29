@@ -13,6 +13,7 @@ mod injection;
 pub mod mcp;
 pub mod memory;
 pub mod model;
+pub mod operate;
 pub mod peer;
 pub mod project;
 pub mod rank;

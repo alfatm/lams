@@ -93,6 +93,12 @@ pub enum Error {
     PeerUnknown,
     #[error("the exchange is not complete: {}", failed.join("; "))]
     SyncIncomplete { failed: Vec<String>, exchanged: Value },
+    #[error("the container of the database: {0}")]
+    ContainerFailed(String),
+    #[error("the backup does not hold what it should: {0}. Nothing was changed")]
+    BackupUnusable(String),
+    #[error("something is wrong: {}", failed.join("; "))]
+    Unhealthy { failed: Vec<String>, checks: Value },
     #[error("another import or exchange is storing memories at this moment; try again. Nothing was stored")]
     Busy,
     #[error("the revision {0} is here already with another content or history: one of the two was changed past LAMS")]
@@ -180,6 +186,9 @@ impl Error {
             Self::PeerRefused { .. } => "peer_refused",
             Self::PeerUnknown => "peer_unknown",
             Self::SyncIncomplete { .. } => "sync_incomplete",
+            Self::ContainerFailed(_) => "container_failed",
+            Self::BackupUnusable(_) => "backup_unusable",
+            Self::Unhealthy { .. } => "unhealthy",
             Self::Busy => "busy",
             Self::RevisionDiffers(_) => "revision_differs",
             Self::PairingRefused => "pairing_refused",
@@ -203,6 +212,7 @@ impl Error {
                 error["expected_revisions"] = json!(expected);
                 error["current_revisions"] = json!(current);
             }
+            Self::Unhealthy { checks, .. } => error["checks"] = checks.clone(),
             Self::SyncIncomplete { exchanged, .. } => error["exchanged"] = exchanged.clone(),
             Self::TopicTaken { id, current, .. } => {
                 error["id"] = json!(id);

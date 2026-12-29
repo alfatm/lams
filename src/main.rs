@@ -16,6 +16,9 @@ use lams::error::without_secrets;
 use lams::http::Syncing;
 use lams::memory::{Changes, Clearable, Draft, Kind, Scope, Source};
 use lams::model;
+use lams::operate::container::Container;
+use lams::operate::doctor::Verdict;
+use lams::operate::{backup, doctor, up};
 use lams::peer::Identity;
 use lams::project::Place;
 use lams::store::quarantine::Rewording;
@@ -55,6 +58,18 @@ struct Settings {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Start the database in its container, and prepare it when it is the first time. Also after an upgrade of lams
+    Up {
+        /// Where a new database listens on this host
+        #[arg(long, default_value_t = 5442)]
+        port: u16,
+    },
+    /// Look at everything LAMS needs, and tell what to do. Changes nothing
+    Doctor,
+    /// Write the whole database to a new file, and check it by restoring it once
+    Backup { file: Option<PathBuf> },
+    /// Put a backup in the place of the database. The present one is kept under another name
+    Restore { file: PathBuf },
     /// Create the schema in a new, empty database
     Init,
     /// Bring the schema of an existing database to this version
@@ -461,6 +476,14 @@ fn access(settings: &Settings) -> Result<Access> {
     Ok(Access { options: options(settings)?, token, author: settings.author.clone() })
 }
 
+/// For what works on whole databases, past the rights of principals.
+fn owner_only(settings: &Settings) -> Result<()> {
+    match access(settings)?.token {
+        None => Ok(()),
+        Some(_) => Err(Error::Forbidden { name: "a principal".into(), needs: "the owner".into() }),
+    }
+}
+
 fn database_url(settings: &Settings) -> Result<Option<String>> {
     match &settings.database_url {
         Some(url) => Ok(Some(url.clone())),
@@ -480,6 +503,25 @@ async fn run(cli: Cli) -> Result<Value> {
     let open_with_model = async || access(&settings)?.open_with_model().await;
     let directory = settings.directory.as_path();
     match command {
+        Command::Up { port } => {
+            let url = database_url(&settings)?;
+            Ok(json!(up::up(&config::directory()?, url, port, author).await?))
+        }
+        Command::Doctor => {
+            let checks = doctor::examine(&config::directory()?, access(&settings)).await;
+            let failed = checks.iter().filter(|check| check.verdict == Verdict::Error);
+            let failed: Vec<String> = failed.map(|check| format!("{}: {}", check.name, check.detail)).collect();
+            let checks = json!(checks);
+            if failed.is_empty() { Ok(json!({ "checks": checks })) } else { Err(Error::Unhealthy { failed, checks }) }
+        }
+        Command::Backup { file } => {
+            owner_only(&settings)?;
+            Ok(json!(backup::backup(&Container::find()?, &options()?, file).await?))
+        }
+        Command::Restore { file } => {
+            owner_only(&settings)?;
+            Ok(json!(backup::restore(&Container::find()?, &options()?, &file).await?))
+        }
         Command::Init => {
             Store::init(&options()?).await?;
             Ok(json!({ "initialized": true }))

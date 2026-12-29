@@ -3,10 +3,7 @@
 //! There are no certificate authorities and no host names: the hash of the certificate comes with the pairing code and
 //! is compared on every connection. The dates in a certificate do not count either, because clocks go wrong.
 
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::net::SocketAddr;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +32,7 @@ use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::access::hex;
-use crate::config::private_file;
+use crate::config::{private_file, write_new};
 use crate::error::without_secrets;
 use crate::{Error, Result};
 
@@ -85,19 +82,6 @@ impl Identity {
 
     pub fn fingerprint(&self) -> String {
         fingerprint(&self.certificate)
-    }
-}
-
-/// Appears whole or not at all, and never in place of another.
-fn write_new(directory: &Path, path: &Path, text: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(directory)?;
-    let mut file = tempfile::Builder::new()
-        .make_in(directory, |path| OpenOptions::new().write(true).create_new(true).mode(0o600).open(path))?;
-    file.write_all(text.as_bytes())?;
-    file.as_file().sync_all()?;
-    match file.persist_noclobber(path) {
-        Err(error) if error.error.kind() != std::io::ErrorKind::AlreadyExists => Err(error.error),
-        _ => Ok(()),
     }
 }
 

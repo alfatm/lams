@@ -1,6 +1,8 @@
 //! Where the settings of this user are, and how a door opens the store with them.
 
-use std::os::unix::fs::PermissionsExt;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -35,6 +37,29 @@ impl Config {
         let Some(text) = private_file(&path)? else { return Ok(Self::default()) };
         // The reason stays out: it may quote the password.
         serde_json::from_str(&text).map_err(|_| invalid(&path, "it is not {\"database_url\": \"postgres://…\"}"))
+    }
+
+    /// Never in place of another one.
+    pub fn write_new(&self, directory: &Path) -> Result<()> {
+        let path = directory.join("config.json");
+        let text = serde_json::to_string_pretty(self).expect("plain fields");
+        let written =
+            write_new(directory, &path, &format!("{text}\n")).map_err(|error| invalid(&path, &error.to_string()))?;
+        if written { Ok(()) } else { Err(invalid(&path, "it is here already, without a database_url; add it")) }
+    }
+}
+
+/// Appears whole or not at all, and only its owner can read it. Whether it was written: another file stays.
+pub(crate) fn write_new(directory: &Path, path: &Path, text: &str) -> std::io::Result<bool> {
+    std::fs::create_dir_all(directory)?;
+    let mut file = tempfile::Builder::new()
+        .make_in(directory, |path| OpenOptions::new().write(true).create_new(true).mode(0o600).open(path))?;
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error),
     }
 }
 

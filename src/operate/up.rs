@@ -1,0 +1,135 @@
+//! Starts the database, and prepares it when it is the first time.
+
+use std::net::TcpListener;
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+use axum::http::Uri;
+use serde::Serialize;
+use sqlx::postgres::PgConnectOptions;
+use uuid::Uuid;
+
+use super::backup::{self, Backup};
+use super::container::Container;
+use crate::config::{Access, Config, connect_options};
+use crate::store::Store;
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Up {
+    pub image: &'static str,
+    /// The schema was made by this call: there were no memories here before.
+    pub initialized: bool,
+    pub migrated: bool,
+    /// Made before the server or the schema was changed.
+    pub backup: Option<Backup>,
+}
+
+/// `url` is the known address of the database, if there is one. A new one is written to the configuration.
+pub async fn up(directory: &Path, url: Option<String>, port: u16, author: &str) -> Result<Up> {
+    let container = Container::find()?;
+    let is_first = url.is_none();
+    let url = match url {
+        Some(url) => url,
+        None => {
+            let volume = container.has_volume().await?;
+            if volume {
+                return Err(Error::invalid(
+                    "database_url",
+                    "there is a volume of an earlier installation, but nothing says how to log in to it. Set \
+                     LAMS_DATABASE_URL with the password that was used then",
+                ));
+            }
+            // Whatever can fail on a new host fails here, while nothing is written yet and `up` can be called again.
+            container.fetch().await?;
+            TcpListener::bind(("127.0.0.1", port))
+                .map_err(|error| Error::invalid("port", format!("{port}: {error}; choose another with --port")))?;
+            let password = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            let url = format!("postgres://lams:{password}@127.0.0.1:{port}/lams");
+            // Before the volume is made: a password that nobody knows would lock its data in.
+            Config { database_url: Some(url.clone()) }.write_new(directory)?;
+            url
+        }
+    };
+    let (password, port) = of_container(&url)?;
+    let access = Access { options: connect_options(Some(&url))?, token: None, author: author.into() };
+    let mut done = Up { image: Container::pinned_image(), initialized: false, migrated: false, backup: None };
+    let present = container.image().await?;
+    if present.is_some_and(|image| image != done.image) {
+        // The old server writes it: the new one may not read this volume.
+        container.start().await?;
+        wait(&access.options).await?;
+        done.backup = Some(backup::backup(&container, &access.options, None).await?);
+    }
+    container.up(&password, port).await?;
+    if is_first {
+        container.settle().await?;
+        Store::init(&access.options).await?;
+        done.initialized = true;
+        return Ok(done);
+    }
+    let opened = access.open().await;
+    match opened {
+        Ok(_) => {}
+        Err(Error::SchemaOutdated) => {
+            if done.backup.is_none() {
+                done.backup = Some(backup::backup(&container, &access.options, None).await?);
+            }
+            Store::migrate(&access.options).await?;
+            done.migrated = true;
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(done)
+}
+
+async fn wait(options: &PgConnectOptions) -> Result<()> {
+    let mut answer = Store::reach(options).await;
+    for _ in 0..60 {
+        if answer.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        answer = Store::reach(options).await;
+    }
+    answer
+}
+
+/// The container takes its password and port from the one address that is kept.
+fn of_container(url: &str) -> Result<(String, u16)> {
+    let other = || {
+        let reason = "`lams up` runs a database at postgres://lams:<letters and digits>@127.0.0.1:<port>/lams; a server at \
+                      another address is yours to start";
+        Error::invalid("database_url", reason)
+    };
+    let uri = Uri::from_str(url).map_err(|_| other())?;
+    let authority = uri.authority().ok_or_else(other)?;
+    let (login, _) = authority.as_str().rsplit_once('@').ok_or_else(other)?;
+    let password = login.strip_prefix("lams:").ok_or_else(other)?;
+    let plain = !password.is_empty() && password.chars().all(|letter| letter.is_ascii_alphanumeric());
+    if !plain || uri.path() != "/lams" || !["127.0.0.1", "localhost"].contains(&authority.host()) {
+        return Err(other());
+    }
+    Ok((password.into(), authority.port_u16().unwrap_or(5432)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_database_of_the_container_is_started() {
+        assert_eq!(of_container("postgres://lams:Abc1@127.0.0.1:5442/lams").unwrap(), ("Abc1".into(), 5442));
+        for other in [
+            "postgres://lams:Abc1@db.example:5442/lams",
+            "postgres://root:Abc1@127.0.0.1/lams",
+            "postgres://lams:Abc1@127.0.0.1/other",
+            "postgres://lams@127.0.0.1/lams",
+            "postgres://lams:a%40b@127.0.0.1/lams",
+        ] {
+            let error = of_container(other).unwrap_err().to_string();
+            assert!(!error.contains("Abc1"), "{error}");
+        }
+    }
+}

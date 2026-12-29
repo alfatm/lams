@@ -241,5 +241,36 @@ as well as a changed log.
 
 ## An empty database is never filled on its own
 
-Only `lams init` creates the schema. A lost volume looks exactly like a first install, and a server that quietly started
-afresh would hide the loss.
+Only `lams init`, and the first `lams up` of an installation, create the schema. A lost volume looks exactly like a first
+install, and a server that quietly started afresh would hide the loss.
+
+`lams up` calls it the first time only when there is neither a configured address nor a volume. One without the other is an
+error: a volume whose password is lost holds memories, and an address without its volume had some.
+
+## A backup counts only after it was restored
+
+`lams backup` loads each new file into a database of its own and compares it with the log as it was before the dump. Only
+then the file gets its name.
+
+- **Why:** pgrust is young, and an error in its dump would otherwise be found on the day the backup is needed.
+- **Cost:** a backup takes as long as a restore, and the database twice its room for that time.
+- **A dump, and not a copy of the files:** another version of pgrust reads it, and it is the way back from an upgrade.
+- **Nothing prunes old backups.** Which ones may go is for the owner to say.
+
+## A restore replaces the database as a whole, and deletes nothing
+
+The file is loaded and checked beside the present database; then the two change names. The replaced one stays until the
+owner drops it.
+
+- **Removals are repeated.** What was forgotten or revoked since the backup is so again. Otherwise the way back from a
+  broken disk would also bring back a secret, or let in a lost laptop.
+- **Edits are not.** Whoever restores wants the state of the backup, and `replaced` has the rest.
+- **When the present database cannot be read** the restore goes on without this and says so. Unreadable data is the main
+  reason to restore.
+- **Limit:** the replaced database still holds texts forgotten after the restore.
+
+## A full disk stops the database
+
+pgrust ends itself when it cannot write its log, as PostgreSQL does. LAMS then answers `database_unavailable` and keeps
+nothing aside: a second place for memories would have to be merged, secured and forgotten in as well. `lams doctor` warns
+below 1 GiB of free space.

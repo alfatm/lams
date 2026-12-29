@@ -7,24 +7,93 @@ memories directly, without a server in the middle. **Do not store secrets in it*
 
 ## Install
 
-Needs Docker with Compose, Git and a Rust toolchain. Memories live in [pgrust](https://github.com/malisper/pgrust), a
-separate AGPL-3.0 program that its authors do not call production-ready yet: keep backups.
+Needs Linux, Docker with Compose, and Git. Memories live in [pgrust](https://github.com/malisper/pgrust), a separate
+AGPL-3.0 program that its authors do not call production-ready yet: keep backups.
 
 ```sh
-cp .env.example .env            # set LAMS_DB_PASSWORD
-docker compose up -d --wait
 cargo install --path . --locked
-export LAMS_DATABASE_URL="postgres://lams:<password>@127.0.0.1:5442/lams"
-lams init                       # once, on a new database
+lams up                         # starts the database and prepares it
 lams model install              # optional, about 130 MB: finds by meaning, not only by words
+lams doctor                     # what is missing, and what to do about it
 ```
 
+`lams up` makes a password, keeps it in `~/.config/lams/config.json`, and starts pgrust on `127.0.0.1:5442` (`--port`). The
+memories are in the volume `lams_data`. It is safe to repeat, and never fills an empty database in the place of a known one.
+
 The model ([bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5), MIT) runs on the CPU and sends nothing
-anywhere. Its files are pinned by checksum. On a host without network copy `model.onnx` and `tokenizer.json` there and run
-`lams model install --from <directory>`. Memories saved before get their meanings from `lams reindex`.
+anywhere. Its files are pinned by checksum. Memories saved before get their meanings from `lams reindex`.
 
 If `lams` ever answers `not_initialized` on a machine that had memories, do not run `init`: the database is running on
 another data volume.
+
+<details><summary>On a host without network</summary>
+
+On a host with network, with `<image>` from `compose.yaml` and its digest `sha256:…`:
+
+```sh
+docker pull <image> && docker save <image> -o pgrust.tar
+```
+
+Carry over `pgrust.tar`, the `lams` program, and `model.onnx` with `tokenizer.json`. Then on the other one:
+
+```sh
+docker load -i pgrust.tar
+docker tag sha256:… malisper/pgrust:v0.3      # a loaded image has no name, and `lams up` looks for this one
+lams up
+lams model install --from <directory>
+```
+
+Docker has to use its containerd image store there, the default of new installations since version 29. The older store does
+not keep the digest that `lams up` looks for.
+
+</details>
+
+<details><summary>With a database of your own making</summary>
+
+`compose.yaml` and `.env.example` start the same container by hand, and any pgrust elsewhere works too. Set
+`LAMS_DATABASE_URL="postgres://<user>:<password>@<host>:<port>/<database>"` and run `lams init` once, on the empty database.
+`backup` and `restore` need the container of `lams up`; elsewhere use `pg_dump` and `pg_restore`.
+
+</details>
+
+To keep `lams serve` running, for HTTP or for the exchange with other hosts, `~/.config/systemd/user/lams.service`:
+
+```ini
+[Service]
+ExecStart=%h/.cargo/bin/lams serve
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+`systemctl --user enable --now lams`, and `loginctl enable-linger` to have it without a login.
+
+### Backups
+
+```sh
+lams backup                     # to ~/.local/share/lams/backups, or to a file you name
+lams restore <file>
+```
+
+| | |
+|---|---|
+| Is it good? | `backup` restores every new file into a database of its own and checks the audit there, before the file gets its name |
+| In the file | everything in the database, in plain form: memories with their history, principals, peers, the audit |
+| Not in the file | `~/.config/lams`: the password, the tokens, and the key of this host. Copy it too, or make new ones and pair again |
+| Restoring | agents are cut off for a moment. A file that is damaged or does not fit changes nothing |
+| Forgotten and revoked since the backup | stays so. Only when the present database can no longer be read there is nothing to learn it from; `again` is `null` then: look at `lams principal list` |
+| The database from before | stays beside as `replaced`, with everything in it, until you drop it: `docker exec lams-pgrust-1 dropdb -U lams <name>` |
+| Old files | nothing deletes them, and a memory that you forget stays in the older ones |
+
+For one every day: `0 13 * * * $HOME/.cargo/bin/lams backup` in `crontab -e`. `lams doctor` warns when the newest is older than a week.
+
+### Upgrades
+
+Install the new `lams`, stop what runs the old one, then `lams up`. When the image of pgrust or the schema is another one, it makes a
+backup first and names the file. To go back, install the old `lams`, run `lams restore <file>`, then `lams up`. What was
+written in between is then in the `replaced` database only, and what was forgotten or revoked in between has to be so again.
 
 ## Use
 
@@ -159,7 +228,7 @@ A project that was bound by hand has to be bound on the other host too: `lams pr
 
 Forgetting reaches the other host with the next exchange, and a restored backup does not bring a text back once it has
 exchanged with a host that knows better. A host that is switched off or shut out keeps its copy: nobody can erase that
-from here. After restoring a backup look at `lams principal list` first: a peer revoked since then is let in again.
+from here.
 
 The key of a host is in `node.pem`. Do not copy it to another one.
 
@@ -171,7 +240,12 @@ The key of a host is in `node.pem`. Do not copy it to another one.
 | `tokens/<name>` | the token of the principal that `--as <name>` stands for |
 | `node.pem` | the key by which other hosts know this one, made when it is first needed |
 
-Files that other users can read are refused (`chmod 600`). `LAMS_CONFIG_DIR` moves the directory.
+Files that other users can read are refused (`chmod 600`).
+
+| Variable | Does |
+|---|---|
+| `LAMS_CONFIG_DIR`, `LAMS_BACKUP_DIR`, `LAMS_MODEL_DIR` | move these directories |
+| `LAMS_INSTANCE` | the name of the container and the volume, for a second installation on one host; `lams` without it. It needs a `LAMS_CONFIG_DIR` and a port of its own |
 
 ### Search
 
@@ -278,6 +352,8 @@ which of them went through LAMS.
 
 `just check` before every commit, `just test` for the tests against a throwaway pgrust, `just eval` for the quality of the
 search.
+`scripts/check-install.sh <lams>` installs, damages and restores it as on a new host. `scripts/check-failures.sh <lams>`
+cuts the power and fills the disk.
 [docs/decisions.md](docs/decisions.md) has the reasons behind the design.
 
 ## License

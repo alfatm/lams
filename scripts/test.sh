@@ -4,7 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 image=${LAMS_PGRUST_IMAGE:-$(sed -n 's/^ *image: *//p' compose.yaml)}
-name=lams-test-$$
+export LAMS_INSTANCE=lams-test-$$
+name=$LAMS_INSTANCE-pgrust-1
 trap 'docker rm -fv "$name" >/dev/null 2>&1' EXIT
 docker run -d --name "$name" -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1::5432 "$image" \
   postgres -c max_connections=400 >/dev/null
