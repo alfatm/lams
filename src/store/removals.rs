@@ -11,6 +11,12 @@ use super::{Store, connect, transfer};
 use crate::archive::{Archive, MemoryRecord, ProjectRecord};
 use crate::{Error, Result};
 
+const OF_THE_BACKUP: &str = "rights and keys of other hosts are those of the backup, except for who was revoked";
+
+/// A refused attempt is in the log too.
+const DROPPED: &str = "SELECT subject FROM audit \
+     WHERE action = 'quarantine_drop' AND result = 'ok' AND subject IS NOT NULL ORDER BY seq";
+
 /// Each part is read on its own: the database may be replaced because it is damaged. What is `None` could not be read.
 #[derive(Debug, Default)]
 pub(crate) struct Removals {
@@ -68,7 +74,7 @@ impl Removals {
         removals.projects = removals.told("projects", projects);
         let forgotten = forgotten(old).await;
         removals.forgotten = removals.told("forgotten memories", forgotten);
-        let dropped = sqlx::query_scalar("SELECT subject FROM audit WHERE action = 'quarantine_drop'");
+        let dropped = sqlx::query_scalar(DROPPED);
         let dropped = dropped.fetch_all(&mut *old).await.map_err(Error::from);
         removals.dropped = removals.told("records dropped from the quarantine", dropped);
         let principals =
@@ -76,10 +82,11 @@ impl Removals {
         let principals = principals.fetch_all(&mut *old).await.map_err(Error::from);
         removals.principals = removals.told("principals", principals);
         let goes_on = goes_on(old, backup).await;
-        removals.goes_on = removals.told("whether it has gone on from the backup", goes_on).unwrap_or_default();
+        let goes_on = removals.told("whether the replaced database has gone on from this backup", goes_on);
+        removals.goes_on = goes_on.unwrap_or_default();
         if !removals.goes_on {
-            let reason = "the replaced database has not gone on from this backup, so they are those of the backup";
-            removals.failed.push(format!("rights and keys of other hosts, except for who was revoked: {reason}"));
+            let reason = if goes_on.is_some() { ": the replaced database has not gone on from it" } else { "" };
+            removals.failed.push(format!("{OF_THE_BACKUP}{reason}"));
             return removals;
         }
         let grants = sqlx::query_as(
@@ -116,18 +123,24 @@ impl Removals {
         let refused = imported.refused.iter().map(|refused| format!("{}: {}", refused.id, refused.message));
         self.failed.extend(refused);
         let mut tx = new.pool.begin().await?;
+        let dropped = self.dropped.take().unwrap_or_default();
         sqlx::query("UPDATE quarantine SET record = NULL WHERE id::text = ANY($1)")
-            .bind(self.dropped.take().unwrap_or_default())
+            .bind(&dropped)
             .execute(&mut *tx)
             .await?;
-        new.record_all(&mut tx, [Event::new("restore")]).await?;
+        // Into this log as well, for the next restore of the same backup.
+        let known: Vec<String> = sqlx::query_scalar(DROPPED).fetch_all(&mut *tx).await?;
+        let dropped = dropped.into_iter().filter(|id| !known.contains(id));
+        let dropped = dropped.map(|id| Event { subject: Some(id), ..Event::new("quarantine_drop") });
+        new.record_all(&mut tx, dropped.chain([Event::new("restore")])).await?;
         tx.commit().await?;
         let access = self.take_access(new).await;
         match access {
             Ok(()) => {}
             // Rows that contradict each other. The disk or the server would be another matter.
             Err(Error::Database(error)) if is_contradiction(&error) => {
-                self.failed.push(format!("principals, rights and other hosts: {error}"));
+                self.failed.push(format!("{OF_THE_BACKUP}: {error}"));
+                self.revoke_only(new).await?;
             }
             Err(error) => return Err(error),
         }
@@ -136,17 +149,11 @@ impl Removals {
 
     /// Who may do what stays as it was a moment ago, not as it was at the time of the backup.
     async fn take_access(&self, new: &Store) -> Result<()> {
+        if !self.goes_on {
+            return self.revoke_only(new).await;
+        }
         let mut tx = new.pool.begin().await?;
         let principals = self.principals.as_deref().unwrap_or_default();
-        if !self.goes_on {
-            let revoked = principals.iter().filter(|known| known.revoked_at.is_some());
-            sqlx::query("UPDATE principal SET revoked_at = now() WHERE revoked_at IS NULL AND name = ANY($1)")
-                .bind(revoked.map(|known| known.name.clone()).collect::<Vec<_>>())
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            return Ok(());
-        }
         for principal in principals {
             sqlx::query(
                 "INSERT INTO principal (id, name, token_hash, created_at, revoked_at) VALUES ($1, $2, $3, $4, $5) \
@@ -180,6 +187,26 @@ impl Removals {
                 .execute(&mut *tx)
                 .await?;
             }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Also those that the backup does not know: the next one may.
+    async fn revoke_only(&self, new: &Store) -> Result<()> {
+        let mut tx = new.pool.begin().await?;
+        let principals = self.principals.iter().flatten();
+        for principal in principals.filter(|principal| principal.revoked_at.is_some()) {
+            sqlx::query(
+                "INSERT INTO principal (id, name, created_at, revoked_at) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (name) DO UPDATE SET revoked_at = EXCLUDED.revoked_at",
+            )
+            .bind(principal.id)
+            .bind(&principal.name)
+            .bind(principal.created_at)
+            .bind(principal.revoked_at)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())

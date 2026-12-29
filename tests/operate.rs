@@ -105,6 +105,9 @@ async fn rights_and_removals_stay_as_they_were_before_the_restore() {
     store.join(&code, "its new key").await.unwrap();
     store.forget(doomed.id, &[doomed.revision]).await.unwrap();
     let waiting = store.quarantined().await.unwrap();
+    // A refused attempt is in the log as well.
+    let agent = Store::open(options.clone()).await.unwrap().sign_in(&token("b")).await.unwrap();
+    assert_eq!(agent.drop_held(waiting[1].id).await.unwrap_err().code(), "forbidden");
     store.drop_held(waiting[0].id).await.unwrap();
     store.accept(waiting[1].id, None).await.unwrap();
     sqlx::query("UPDATE revision SET source = '[]'").execute(&mut sql(&options).await).await.unwrap();
@@ -128,6 +131,19 @@ async fn rights_and_removals_stay_as_they_were_before_the_restore() {
     let stolen = Store::open(options.clone()).await.unwrap().as_peer("stolen").await;
     assert_eq!(stolen.unwrap_err().code(), "peer_unknown");
     // The accepted one waits again: its memory is not in the backup. The dropped one is erased.
+    let again = now.quarantined().await.unwrap();
+    assert_eq!(again.iter().map(|held| held.id).collect::<Vec<_>>(), [waiting[1].id]);
+
+    // Once more, over rights that contradict each other: whoever is revoked stays out all the same.
+    now.revoke("a").await.unwrap();
+    let twice = "ALTER TABLE access_grant DROP CONSTRAINT access_grant_pkey; \
+                 INSERT INTO access_grant SELECT * FROM access_grant";
+    sqlx::raw_sql(twice).execute(&mut sql(&options).await).await.unwrap();
+    let restored = restore(&container, &options, &file).await.unwrap();
+    assert!(restored.not_repeated.iter().any(|one| one.contains("except for who was revoked")), "{restored:?}");
+    let now = Store::open(options.clone()).await.unwrap();
+    let revoked = now.principals().await.unwrap().into_iter().filter(|known| known.revoked);
+    assert_eq!(revoked.map(|known| known.name).collect::<Vec<_>>(), ["a"]);
     let again = now.quarantined().await.unwrap();
     assert_eq!(again.iter().map(|held| held.id).collect::<Vec<_>>(), [waiting[1].id]);
 }
