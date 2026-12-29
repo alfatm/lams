@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Prints what the binary for a target is made of: every crate in it, with its licence, its source and its notices.
 #   third-party.sh <target>
+# shellcheck disable=SC2016 # the backticks are Markdown
 set -euo pipefail
-# The backticks are Markdown.
-# shellcheck disable=SC2016
 cd "$(dirname "$0")/.."
 packages=$(cargo tree --locked -e normal --target "$1" --prefix none --format '{p}' | awk '{print $1, substr($2, 2)}' | sort -u)
 metadata=$(cargo metadata --locked --format-version 1)
