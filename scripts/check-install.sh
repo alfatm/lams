@@ -74,6 +74,8 @@ expect "$(restarts)" 0
 wait $!
 for _ in $(seq 30); do if [ "$(restarts)" = 1 ]; then break; fi; sleep 1; done
 expect "$(restarts)" 1
+# It has begun to start, and answers a moment later.
+for _ in $(seq 30); do if docker exec "$container" pg_isready -q -h 127.0.0.1 -U lams; then break; fi; sleep 1; done
 expect "$(get '.data.results[0].id' search keyring)" "$id"
 "$lams" up >/dev/null
 
