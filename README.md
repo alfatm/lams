@@ -63,8 +63,8 @@ not keep the digest that `lams up` looks for.
 
 </details>
 
-pgrust 0.3 loses some memory with every connection. Above 4 GiB, and when nobody is at work, the database restarts by itself,
-within about a second. For another limit run `lams up` with `LAMS_DB_MEMORY_MAX=<bytes>`, every time.
+pgrust 0.3 loses some memory with every connection. Above 4 GiB, and when nobody is at work, the database restarts by itself
+within seconds; a command in that moment can fail with `database_unavailable`, so repeat it. For another limit run `lams up` with `LAMS_DB_MEMORY_MAX=<bytes>`, every time.
 
 To keep `lams serve` running, for HTTP or for the exchange with other hosts, `~/.config/systemd/user/lams.service`:
 

@@ -109,8 +109,8 @@ async fn memory_used() -> Option<Check> {
     let container = Container::find().ok()?;
     let said = container.exec(&["cat", "/sys/fs/cgroup/memory.stat"], None, None).await.ok()?;
     let used: u64 = said.lines().find_map(|line| line.strip_prefix("anon "))?.trim().parse().ok()?;
-    let limit = container.exec(&["printenv", "LAMS_MEMORY_MAX"], None, None).await;
-    let limit = limit.ok().and_then(|limit| limit.parse::<u64>().ok());
+    let limit = container.exec(&["sh", "-c", "echo $LAMS_MEMORY_MAX"], None, None).await.ok()?;
+    let limit = limit.parse::<u64>().ok();
     let holds = format!("the database holds {} MiB", used / 1024 / 1024);
     Some(match limit {
         None => {

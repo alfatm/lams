@@ -65,6 +65,7 @@ pub async fn backup(container: &Container, options: &PgConnectOptions, file: Opt
         None => directory()?.join(format!("lams-{}.dump", Utc::now().format("%Y%m%dT%H%M%SZ"))),
     };
     let failed = |error: std::io::Error| Error::invalid("file", format!("{}: {error}", file.display()));
+    let _held = Store::backing_up(options).await?;
     // What is in the log by now must be in the file too. It also tells whether this container has this database.
     let before = Store::log_head(options).await?;
     let parent = file.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));

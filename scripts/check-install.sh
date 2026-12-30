@@ -62,6 +62,7 @@ id=$(get '.data.results[0].id' search keyring)
 step "a restart above the limit of memory, but not while somebody is at work"
 container=$LAMS_INSTANCE-pgrust-1
 restarts() { docker inspect -f '{{.RestartCount}}' "$container"; }
+if LAMS_DB_MEMORY_MAX=4g "$lams" up >/dev/null; then echo "it took 4g for a number" >&2; exit 1; fi
 LAMS_DB_MEMORY_MAX=1 "$lams" up >/dev/null
 sleep 12
 expect "$(restarts)" 0

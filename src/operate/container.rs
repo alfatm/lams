@@ -17,6 +17,9 @@ const COMPOSE: &str = include_str!("../../compose.yaml");
 /// Docker, or Podman where there is no Docker.
 const TOOLS: [&str; 2] = ["docker", "podman"];
 
+/// Compose reads it.
+const MEMORY_MAX: &str = "LAMS_DB_MEMORY_MAX";
+
 #[derive(Debug, Clone)]
 pub struct Container {
     tool: PathBuf,
@@ -84,6 +87,11 @@ impl Container {
 
     /// Makes the container of this version, on the volume that is there. Returns when the database answers.
     pub async fn up(&self, password: &str, port: u16) -> Result<()> {
+        // The health check could not compare with anything else, and would never restart the server.
+        let limit = std::env::var(MEMORY_MAX).unwrap_or_default();
+        if !limit.is_empty() && limit.parse::<u64>().is_err() {
+            return Err(Error::invalid("memory_max", format!("{MEMORY_MAX} is a number of bytes, such as 4294967296")));
+        }
         let mut command = Command::new(&self.tool);
         command
             .args(["compose", "-p", &self.instance, "-f", "-", "up", "-d", "--wait"])

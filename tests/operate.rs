@@ -55,6 +55,42 @@ async fn a_restored_backup_has_everything_but_what_was_forgotten_and_revoked_sin
     assert_eq!(former.get(kept.id).await.unwrap().current[0].revision, revised.revision);
 }
 
+/// The health check restarts a server that has grown, unless somebody holds a lock.
+#[tokio::test]
+async fn a_backup_holds_a_lock_also_between_its_steps() {
+    let (options, _) = database().await;
+    let name = options.get_database().unwrap().to_owned();
+    let mut watcher = sql(&options.clone().database("postgres")).await;
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("lams.dump");
+    let container = Container::find().unwrap();
+    let done = std::cell::Cell::new(false);
+    let backing_up = async {
+        backup(&container, &options, Some(file)).await.unwrap();
+        done.set(true);
+    };
+    let watching = async {
+        let mut seen = 0;
+        while !done.get() {
+            // Its own database is there from the second step to the last.
+            let (copy, held): (bool, bool) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM pg_database WHERE starts_with(datname::text, $1 || '_check_')), \
+             EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+             AND (classid::bigint << 32) | objid::bigint = hashtextextended('backup ' || $1, 0))",
+            )
+            .bind(&name)
+            .fetch_one(&mut watcher)
+            .await
+            .unwrap();
+            assert!(held || !copy);
+            seen += usize::from(copy && held);
+        }
+        seen
+    };
+    let ((), seen) = tokio::join!(backing_up, watching);
+    assert!(seen > 0);
+}
+
 #[tokio::test]
 async fn a_newer_backup_over_an_older_database_keeps_its_own_rights() {
     let (options, store) = database().await;

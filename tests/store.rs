@@ -746,6 +746,27 @@ async fn a_silent_server_is_unavailable_and_not_waited_for() {
 }
 
 #[tokio::test]
+async fn a_server_that_goes_silent_after_the_login_is_not_waited_for() {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut connections = Vec::new();
+        for connection in server.incoming() {
+            let mut connection = connection.unwrap();
+            let greeting = connection.read(&mut [0; 1024]).unwrap();
+            assert!(greeting > 0);
+            // The login is accepted, and it is ready for a query.
+            connection.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").unwrap();
+            connections.push(connection);
+        }
+    });
+    let options = PgConnectOptions::new().host("127.0.0.1").port(port).ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(20), Store::open(options)).await;
+    assert_eq!(opened.expect("it gives up by itself").unwrap_err().code(), "database_unavailable");
+}
+
+#[tokio::test]
 async fn a_server_that_is_down_is_reported_at_once() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let options = PgConnectOptions::new().host("127.0.0.1").port(taken.local_addr().unwrap().port());

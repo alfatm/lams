@@ -69,19 +69,29 @@ pub(super) async fn missing(options: &PgConnectOptions) -> Error {
     Error::DatabaseMissing { name: name(options).into(), left }
 }
 
-/// Lets go of the database when it is dropped with its connection.
+/// A lock that ends with its connection. While somebody holds one, the health check in `compose.yaml` restarts nothing.
 #[derive(Debug)]
-pub(crate) struct Restoring(#[allow(dead_code, reason = "the lock lives as long as the connection")] PgConnection);
+pub(crate) struct Held(#[allow(dead_code, reason = "the lock lives as long as the connection")] PgConnection);
 
 impl Store {
     /// Two restores at once would each take the other's database for the one to replace.
-    pub(crate) async fn restoring(options: &PgConnectOptions) -> Result<Restoring> {
+    pub(crate) async fn restoring(options: &PgConnectOptions) -> Result<Held> {
         let mut connection = beside(options).await?;
         let alone = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
             .bind(format!("restore {}", name(options)))
             .fetch_one(&mut connection)
             .await?;
-        if alone { Ok(Restoring(connection)) } else { Err(Error::Busy) }
+        if alone { Ok(Held(connection)) } else { Err(Error::Busy) }
+    }
+
+    /// Between its steps a backup is not connected, and it would look as if nobody were at work.
+    pub(crate) async fn backing_up(options: &PgConnectOptions) -> Result<Held> {
+        let mut connection = beside(options).await?;
+        sqlx::query("SELECT pg_advisory_lock_shared(hashtextextended($1, 0))")
+            .bind(format!("backup {}", name(options)))
+            .execute(&mut connection)
+            .await?;
+        Ok(Held(connection))
     }
 
     /// Databases that a backup or a restore has left beside this one.

@@ -74,7 +74,8 @@ impl Store {
         let checked = check(&pool, &options).await;
         if let Err(error) = checked {
             // Nobody may be left in a database that is about to be renamed or dropped.
-            pool.close().await;
+            // A server that went silent does not take the farewell either.
+            tokio::time::timeout(POOL_PATIENCE, pool.close()).await.ok();
             return Err(error);
         }
         let caller = Caller::Owner { name: "owner".into() };

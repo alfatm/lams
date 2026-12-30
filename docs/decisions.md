@@ -20,11 +20,13 @@ there, and 0.3 forgets to free a few things when the thread ends. Its sources ha
 is no image. Nothing outside can free that memory: closing connections adds to it, and only a restart gives it back.
 
 - **Above 4 GiB, and when nobody is at work,** the health check of the container stops the server and Docker starts it
-  again. That takes about a second, and a request that comes meanwhile waits for it. `LAMS_DB_MEMORY_MAX` sets another limit.
+  again within seconds. An agent's open session waits for it; a command in that moment, or a save that begins in it, can fail
+  with `database_unavailable`. What was confirmed is safe. `LAMS_DB_MEMORY_MAX` sets another limit.
 - **Not within an hour of the last start:** a database that really needs that much would restart for ever.
 - **The health check connects once after a start,** not every 5 seconds: that alone would lose some 80 MiB a day.
 - **Rejected:** a limit of Docker's own. It kills the server in the middle of the work.
 - **Rejected:** a watchdog in `lams serve`. Many installations run no server.
+- **Cost:** a server that hangs later on is still called healthy. Nothing in LAMS relies on that word after the start.
 - **Cost:** a server started in another way than by `compose.yaml` is not watched, and `lams doctor` says so.
 
 ## Memory is in English
