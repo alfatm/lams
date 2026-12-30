@@ -15,8 +15,6 @@ use crate::store::Store;
 const BACKUP_AGE_MAX: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Below this the database may stop in the middle of a write.
 const FREE_MIN_KIB: u64 = 1024 * 1024;
-/// A new database takes about 0.4 GiB, and pgrust 0.3 grows with every connection it has had.
-const MEMORY_MAX: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -106,15 +104,26 @@ async fn free_space() -> Option<Check> {
     Some(check("disk", if free < FREE_MIN_KIB { Verdict::Error } else { Verdict::Ok }, detail))
 }
 
+/// pgrust 0.3 grows with every connection it has had. The health check in `compose.yaml` restarts it above a limit.
 async fn memory_used() -> Option<Check> {
-    let said = Container::find().ok()?.exec(&["cat", "/sys/fs/cgroup/memory.stat"], None, None).await.ok()?;
+    let container = Container::find().ok()?;
+    let said = container.exec(&["cat", "/sys/fs/cgroup/memory.stat"], None, None).await.ok()?;
     let used: u64 = said.lines().find_map(|line| line.strip_prefix("anon "))?.trim().parse().ok()?;
-    let detail = format!("the database holds {} MiB", used / 1024 / 1024);
-    Some(if used > MEMORY_MAX {
-        let advice = "it never gives back what past connections took; restart its container when no agent is at work";
-        check("memory", Verdict::Warning, format!("{detail}; {advice}"))
-    } else {
-        check("memory", Verdict::Ok, detail)
+    let limit = container.exec(&["printenv", "LAMS_MEMORY_MAX"], None, None).await;
+    let limit = limit.ok().and_then(|limit| limit.parse::<u64>().ok());
+    let holds = format!("the database holds {} MiB", used / 1024 / 1024);
+    Some(match limit {
+        None => {
+            check("memory", Verdict::Warning, format!("{holds}, and nothing restarts it when it grows; run `lams up`"))
+        }
+        Some(limit) => {
+            let verdict = if used > limit { Verdict::Warning } else { Verdict::Ok };
+            check(
+                "memory",
+                verdict,
+                format!("{holds}; above {} it restarts when nobody is at work", limit / 1024 / 1024),
+            )
+        }
     })
 }
 

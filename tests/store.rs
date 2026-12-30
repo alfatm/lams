@@ -746,6 +746,32 @@ async fn a_silent_server_is_unavailable_and_not_waited_for() {
 }
 
 #[tokio::test]
+async fn a_server_that_is_down_is_reported_at_once() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let options = PgConnectOptions::new().host("127.0.0.1").port(taken.local_addr().unwrap().port());
+    drop(taken);
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(3), Store::open(options)).await;
+    let error = opened.expect("it does not wait as long as the pool").unwrap_err();
+    assert_eq!(error.code(), "database_unavailable");
+    assert!(error.to_string().contains("refused"), "{error}");
+}
+
+/// pgrust 0.3 never gives back all the memory of a connection, and every command opens a store.
+#[tokio::test]
+async fn one_connection_looks_at_the_schema_and_does_the_work() {
+    let (options, store) = database().await;
+    let mut watcher = sql(&options).await;
+    let mut connected = async || {
+        let others = "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()";
+        sqlx::query_scalar::<_, i32>(others).fetch_all(&mut watcher).await.unwrap()
+    };
+    let opened = connected().await;
+    assert_eq!(opened.len(), 1);
+    store.save(&nowhere(), &Scope::Global, &draft("Start")).await.unwrap();
+    assert_eq!(connected().await, opened);
+}
+
+#[tokio::test]
 async fn an_empty_or_foreign_database_is_refused_untouched() {
     let options = empty_database().await;
     assert_eq!(Store::open(options.clone()).await.unwrap_err().code(), "not_initialized");

@@ -59,6 +59,23 @@ docker rm -f "$LAMS_INSTANCE-pgrust-1" >/dev/null
 expect "$(get '.data.initialized | not' up)" true
 id=$(get '.data.results[0].id' search keyring)
 
+step "a restart above the limit of memory, but not while somebody is at work"
+container=$LAMS_INSTANCE-pgrust-1
+restarts() { docker inspect -f '{{.RestartCount}}' "$container"; }
+LAMS_DB_MEMORY_MAX=1 "$lams" up >/dev/null
+sleep 12
+expect "$(restarts)" 0
+docker exec "$container" psql -qU lams -c 'BEGIN' -c 'SELECT 1' -c 'SELECT pg_sleep(25)' >/dev/null &
+sleep 1
+docker exec "$container" touch -d '2 hours ago' /tmp/lams-ready
+sleep 14
+expect "$(restarts)" 0
+wait $!
+for _ in $(seq 30); do if [ "$(restarts)" = 1 ]; then break; fi; sleep 1; done
+expect "$(restarts)" 1
+expect "$(get '.data.results[0].id' search keyring)" "$id"
+"$lams" up >/dev/null
+
 step "backup, damage, restore"
 file=$(get .data.file backup)
 revision=$(get '.data.current[0].revision' get "$id")

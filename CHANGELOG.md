@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- The database restarts by itself when pgrust 0.3 has grown above 4 GiB and nobody is at work. `LAMS_DB_MEMORY_MAX`, in
+  bytes, sets another limit.
+- It grows more slowly: its health check no longer connects every 5 seconds, which lost some 80 MiB a day even without any
+  agent, and a command makes one connection instead of two.
+
+Run `lams up` once after the update: it makes the container anew, on the same data.
+
 ## 0.1.0
 
 The first release. Linux on x86_64 and aarch64.

@@ -32,6 +32,8 @@ use audit::{Event, digest, record};
 
 /// For a server that accepts the connection and then stays silent.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A pool waits for a server that refuses, and does not say what is wrong. After this the server is asked directly.
+const POOL_PATIENCE: Duration = Duration::from_millis(500);
 
 static MIGRATOR: Migrator = sqlx::migrate!();
 
@@ -65,16 +67,16 @@ impl Store {
     /// Opens a database that already has this version's schema. Never creates one: an empty database
     /// where memories used to be means a wrong data volume, and filling it would hide that.
     pub async fn open(options: PgConnectOptions) -> Result<Self> {
-        let mut connection = connect(&options).await?;
-        match schema(&mut connection).await? {
-            Schema::Current => {}
-            Schema::Absent => return Err(Error::NotInitialized),
-            Schema::Behind => return Err(Error::SchemaOutdated),
-        }
-        connection.close().await?;
-        // pgrust 0.3 keeps some memory of every connection for good, so none is replaced for its age alone.
+        // pgrust 0.3 keeps some memory of every connection for good: none is replaced for its age alone, and the one that
+        // looks at the schema is the one that works afterwards.
         let pool = PgPoolOptions::new().max_connections(8).acquire_timeout(CONNECT_TIMEOUT).max_lifetime(None);
-        let pool = pool.connect_lazy_with(options);
+        let pool = pool.connect_lazy_with(options.clone());
+        let checked = check(&pool, &options).await;
+        if let Err(error) = checked {
+            // Nobody may be left in a database that is about to be renamed or dropped.
+            pool.close().await;
+            return Err(error);
+        }
         let caller = Caller::Owner { name: "owner".into() };
         Ok(Self { pool, model: Err("no model was loaded".into()), caller })
     }
@@ -714,10 +716,46 @@ async fn insert_alias(tx: &mut PgTransaction<'_>, kind: &str, key: &str, project
     Ok(inserted.rows_affected() > 0)
 }
 
+/// Whether the database has this version's schema. Leaves its connection in the pool.
+async fn check(pool: &PgPool, options: &PgConnectOptions) -> Result<()> {
+    let greeted = tokio::time::timeout(POOL_PATIENCE, async {
+        let mut connection = pool.acquire().await?;
+        let version = version(&mut connection).await?;
+        Ok::<_, sqlx::Error>((connection, version))
+    })
+    .await;
+    let mut connection = match greeted {
+        Ok(Ok((connection, version))) => {
+            only_pgrust(version)?;
+            connection
+        }
+        Ok(Err(_)) | Err(_) => {
+            connect(options).await?.close().await?;
+            pool.acquire().await?
+        }
+    };
+    let schema = schema(&mut connection).await;
+    // Dropped, it would come back a moment later, and the first statement would open another one.
+    connection.return_to_pool().await;
+    match schema? {
+        Schema::Current => Ok(()),
+        Schema::Absent => Err(Error::NotInitialized),
+        Schema::Behind => Err(Error::SchemaOutdated),
+    }
+}
+
+async fn version(connection: &mut PgConnection) -> sqlx::Result<String> {
+    sqlx::query_scalar("SELECT version()").fetch_one(connection).await
+}
+
+fn only_pgrust(version: String) -> Result<()> {
+    if version.contains("pgrust") { Ok(()) } else { Err(Error::WrongServer(version)) }
+}
+
 async fn connect(options: &PgConnectOptions) -> Result<PgConnection> {
     let answer = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let mut connection = PgConnection::connect_with(options).await?;
-        let version = sqlx::query_scalar::<_, String>("SELECT version()").fetch_one(&mut connection).await?;
+        let version = version(&mut connection).await?;
         Ok::<_, sqlx::Error>((connection, version))
     })
     .await
@@ -729,9 +767,7 @@ async fn connect(options: &PgConnectOptions) -> Result<PgConnection> {
         }
         Err(error) => return Err(Error::DatabaseUnavailable(error.to_string())),
     };
-    if !version.contains("pgrust") {
-        return Err(Error::WrongServer(version));
-    }
+    only_pgrust(version)?;
     Ok(connection)
 }
 

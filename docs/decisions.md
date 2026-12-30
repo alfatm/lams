@@ -10,10 +10,22 @@ LAMS refuses to talk to any other server, PostgreSQL included. One database mean
   export of some hundred rows fails there with `pull adapter overflow`, on a plain read of a whole table.
 - **Cost:** pgrust is young. A plan it cannot run is an error, and plans change as the data grows. So statements stay
   short, and each one is tested under every planner setting.
-- **Cost:** 0.3 keeps about 120 KiB of every connection that did some work, until it is restarted; 0.4-beta does not
-  seem to. LAMS therefore keeps its connections, and `lams doctor` warns above 2 GiB. Every command on the command line
-  is a connection of its own.
-- **Upgrade:** the tests also run against the candidate image (`LAMS_PGRUST_IMAGE`).
+- **Upgrade:** planned for the first quarter of 2027. The tests also run against the candidate image
+  (`LAMS_PGRUST_IMAGE`).
+
+### It is restarted when it has grown
+
+pgrust 0.3 loses some memory with every connection that ends, about 70 KiB for a command of LAMS. A connection is a thread
+there, and 0.3 forgets to free a few things when the thread ends. Its sources have that fixed from 0.3.1 on, for which there
+is no image. Nothing outside can free that memory: closing connections adds to it, and only a restart gives it back.
+
+- **Above 4 GiB, and when nobody is at work,** the health check of the container stops the server and Docker starts it
+  again. That takes about a second, and a request that comes meanwhile waits for it. `LAMS_DB_MEMORY_MAX` sets another limit.
+- **Not within an hour of the last start:** a database that really needs that much would restart for ever.
+- **The health check connects once after a start,** not every 5 seconds: that alone would lose some 80 MiB a day.
+- **Rejected:** a limit of Docker's own. It kills the server in the middle of the work.
+- **Rejected:** a watchdog in `lams serve`. Many installations run no server.
+- **Cost:** a server started in another way than by `compose.yaml` is not watched, and `lams doctor` says so.
 
 ## Memory is in English
 

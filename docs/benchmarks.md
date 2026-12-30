@@ -63,9 +63,18 @@ pause through the command line, with 1,240 saves.
 | Memory of `lams serve` | about 300 MiB from the beginning to the end |
 | Memory of the database | **grew from 380 to 690 MiB**, evenly |
 
-The growth is in pgrust 0.3: about 120 KiB stay behind for every connection that did some work, and here every command was
-one. 3,000 searches over one connection left 11 MiB. 0.4-beta stayed near 300 MiB in a shorter trial. `lams doctor`
-warns above 2 GiB; a restart of the container gives everything back. Longer runs than this were not made.
+The growth is in pgrust 0.3, which loses memory with every connection that ends. Measured with `lams search`, one after
+another:
+
+| | |
+|---|---|
+| 0.3, 4,500 commands of LAMS 0.1.0 | from 367 to 777 MiB, evenly: 90 KiB for each |
+| 0.3, 1,500 commands since a command makes one connection and not two | 71 KiB for each |
+| 0.3, 3,000 searches over one connection | 11 MiB in all |
+| 0.4-beta, 5,000 commands | levels off near 600 MiB |
+
+Above 4 GiB the database restarts by itself: [decisions.md](decisions.md#it-is-restarted-when-it-has-grown). Longer runs than
+25 minutes were not made.
 
 A power cut and a full disk: `scripts/check-failures.sh`, results in [m0-report.md](m0-report.md).
 
