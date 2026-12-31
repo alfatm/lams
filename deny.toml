@@ -10,7 +10,7 @@ ignore = [
 ]
 
 [licenses]
-# All of them let a binary be passed on together with their texts, which scripts/dist.sh puts beside it.
+# All of them let a binary be passed on together with their texts.
 allow = [
     "Apache-2.0",
     "BSD-3-Clause",
@@ -21,7 +21,7 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-# Its source has to stay available: THIRD-PARTY.md links to it, unchanged.
+# Its source has to stay available: it is on crates.io, and used unchanged.
 exceptions = [{ allow = ["MPL-2.0"], crate = "colored" }]
 
 [bans]

@@ -10,18 +10,16 @@ memories directly, without a server in the middle. **Do not store secrets in it*
 Needs Linux, Docker with Compose, and Git. Memories live in [pgrust](https://github.com/malisper/pgrust), a separate
 AGPL-3.0 program that its authors do not call production-ready yet: keep backups.
 
-Take the archive for your machine and its `.sha256` from the [releases](https://github.com/alfatm/lams/releases), for
-x86_64 or aarch64 with glibc 2.28 or newer:
+With Rust 1.99 or newer and a C compiler:
 
 ```sh
-sha256sum -c lams-*.tar.gz.sha256
-tar xzf lams-*.tar.gz && install -D -t ~/.local/bin lams-*/lams
+cargo install lams --locked
 lams up                         # starts the database and prepares it
 lams model install              # optional, about 130 MB: finds by meaning, not only by words
 lams doctor                     # what is missing, and what to do about it
 ```
 
-From the sources it is `cargo install --path . --locked`, with the compiler that `.github/workflows/ci.yml` names.
+For a new version run `cargo install` and `lams up` again.
 
 `lams up` makes a password, keeps it in `~/.config/lams/config.json`, and starts pgrust on `127.0.0.1:5442` (`--port`).
 The memories are in the volume `lams_data`. It is safe to repeat, also after a first start that did not get through, and
@@ -41,7 +39,8 @@ On a host with network, with `<image>` from `compose.yaml` and its digest `sha25
 docker pull <image> && docker save <image> -o pgrust.tar
 ```
 
-Carry over `pgrust.tar`, the `lams` program, and `model.onnx` with `tokenizer.json`. Then on the other one:
+Carry over `pgrust.tar`, `model.onnx` with `tokenizer.json`, and the `lams` program, built on a system whose glibc is no newer.
+Then on the other one:
 
 ```sh
 docker load -i pgrust.tar
@@ -366,13 +365,17 @@ which of them went through LAMS.
 
 `just check` before every commit, `just test` for the tests against a throwaway pgrust, `just eval` for the quality of the
 search.
-`just deny` checks the dependencies, `just dist` builds the archive of a release: the same commit gives the same bytes.
+`just deny` checks the dependencies.
 `scripts/check-install.sh <lams>` installs, damages and restores it as on a new host. `scripts/check-failures.sh <lams>`
 cuts the power and fills the disk.
+
+A release is `publish-plz update`, the version in `CHANGELOG.md`, a commit, then `publish-plz publish -- --locked`. Nothing runs
+these checks by itself: run all of them before it, the last two with the program that `cargo install --path . --locked` made.
+
 [docs/decisions.md](docs/decisions.md) has the reasons behind the design, [docs/benchmarks.md](docs/benchmarks.md) the
 figures, also beside Leteo and MemHouse.
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you like. A release has the notices of everything in it in
-`THIRD-PARTY.md`. pgrust is a program of its own under AGPL-3.0: `lams up` gets its unchanged image from its authors.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you like.
+pgrust is a program of its own under AGPL-3.0: `lams up` gets its unchanged image from its authors.

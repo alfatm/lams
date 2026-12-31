@@ -302,3 +302,13 @@ owner drops it.
 pgrust ends itself when it cannot write its log, as PostgreSQL does. LAMS then answers `database_unavailable` and keeps
 nothing aside: a second place for memories would have to be merged, secured and forgotten in as well. `lams doctor` warns
 below 1 GiB of free space.
+
+## A release goes to crates.io, and nowhere else
+
+GitHub only holds the sources: no workflows, no archives, no release that a tag starts. A project that is built and
+published from there cannot leave. crates.io is where a Rust program is looked for, and `publish-plz` does the whole release
+from any machine, with the registry as the only record of what is out.
+
+- **Cost:** nothing runs the checks but the one who releases, and nothing builds on aarch64 any more.
+- **Cost:** whoever installs LAMS compiles it, about a minute on a fast machine, and needs Rust.
+- **Cost:** a published version cannot be replaced or deleted, only yanked. A mistake takes the next number.

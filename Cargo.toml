@@ -2,12 +2,15 @@
 name = "lams"
 version = "0.1.1"
 edition = "2024"
+rust-version = "1.99"
 description = "Local-first Agent Memory Server: what coding agents learn about a project, kept on your own machine"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/alfatm/lams"
 readme = "README.md"
 keywords = ["agent", "memory", "local-first", "llm", "server"]
 categories = ["database"]
+# What the program is built from, and nothing of its development.
+include = ["/src", "/assets", "/migrations", "/build.rs", "/compose.yaml", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

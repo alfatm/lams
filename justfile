@@ -16,7 +16,3 @@ test *args:
 # Known holes, licences and sources of the dependencies.
 deny:
     cargo deny --locked check
-
-# The archive of a release, in target/dist. Needs cargo-zigbuild and zig.
-dist *target:
-    scripts/dist.sh {{ target }}
