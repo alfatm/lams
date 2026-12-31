@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # Two hosts of LAMS: how many bytes an exchange takes, and whether both hold out for a while under agents that write,
 # correct, forget and search on both sides.
-#   two-hosts.sh <lams> <model directory> [minutes]
+#   two-hosts.sh <model directory> [minutes]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-lams=$(realpath "$1") model=$(realpath "$2") minutes=${3:-0}
+model=$(realpath "$1") minutes=${2:-0}
 pgrust=${LAMS_PGRUST_IMAGE:-$(sed -n 's/^ *image: *//p' compose.yaml)}
 name=lams-two-$$ client=lams-two-client:$$ work=$(mktemp -d)
 trap 'docker rm -fv "$name"-{a,b} "$name"-{a,b}-db >/dev/null 2>&1 || true; docker rmi "$client" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
-printf 'FROM debian:trixie-slim\nRUN apt-get update -qq && apt-get install -y -qq git >/dev/null\n' | docker build -q -t "$client" - >/dev/null
+scripts/host-image.sh "$client" >/dev/null
 export url=postgres://lams:bench@127.0.0.1/lams
 host() { # Database and LAMS share a network of their own: what leaves it is the exchange.
   docker run -d --name "$name-$1-db" -e POSTGRES_USER=lams -e POSTGRES_DB=lams -e POSTGRES_PASSWORD=bench "$pgrust" >/dev/null
-  docker run -d --name "$name-$1" --network "container:$name-$1-db" -v "$lams:/usr/local/bin/lams:ro" -v "$model:/model:ro" \
+  docker run -d --name "$name-$1" --network "container:$name-$1-db" -v "$model:/model:ro" \
     -e "LAMS_DATABASE_URL=$url" -e "LAMS_MODEL_DIR=$2" -e LAMS_CONFIG_DIR=/tmp/lams "$client" sleep infinity >/dev/null
   for _ in $(seq 120); do
     if docker exec "$name-$1-db" pg_isready -q -h 127.0.0.1 -U lams 2>/dev/null; then break; fi
@@ -50,7 +50,7 @@ exchange "one new note"
 if [ "$minutes" = 0 ]; then exit; fi
 echo "== $minutes minutes"
 for host in a b; do docker rm -f "$name-$host" >/dev/null; docker run -d --name "$name-$host" --network "container:$name-$host-db" \
-  -v "$lams:/usr/local/bin/lams:ro" -v "$model:/model:ro" -e "LAMS_DATABASE_URL=$url" -e LAMS_MODEL_DIR=/model \
+  -v "$model:/model:ro" -e "LAMS_DATABASE_URL=$url" -e LAMS_MODEL_DIR=/model \
   -e LAMS_CONFIG_DIR=/tmp/lams "$client" sleep infinity >/dev/null; done
 docker exec -d "$name-a" lams serve --peers "$(address a):5444"
 sleep 2

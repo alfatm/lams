@@ -20,7 +20,8 @@ What to know before you use it:
   itself within seconds; a command in that moment can fail with `database_unavailable`. `LAMS_DB_MEMORY_MAX`, in bytes, sets
   another limit.
 - Every open agent takes about 300 MiB with the model installed.
-- Not tried yet: the exchange between two machines over a real network, more than two hosts, Podman, and weeks of work
+- The exchange was tried between containers over a bad line, not yet between two machines. Not tried either: more than two
+  hosts, Podman, and weeks of work
   without a restart.
 
 ## 0.1.0

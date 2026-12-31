@@ -82,6 +82,6 @@ A power cut and a full disk: `scripts/check-failures.sh`, results in [m0-report.
 
 ```sh
 bench/run.sh <directory with lams, leteo and memhouse> <model of LAMS> <model of Leteo> <directory for the results>
-bench/two-hosts.sh <lams> <model of LAMS> [minutes]
+bench/two-hosts.sh <model of LAMS> [minutes]
 just eval                                        # the search alone, with every query that it misses
 ```

@@ -367,10 +367,11 @@ which of them went through LAMS.
 search.
 `just deny` checks the dependencies.
 `scripts/check-install.sh <lams>` installs, damages and restores it as on a new host. `scripts/check-failures.sh <lams>`
-cuts the power and fills the disk.
+cuts the power and fills the disk. `scripts/check-hosts.sh` lets two hosts, containers with clean Debian, exchange over a slow line
+that loses packets and breaks.
 
 A release is `publish-plz update`, the version in `CHANGELOG.md`, a commit, then `publish-plz publish -- --locked`. Nothing runs
-these checks by itself: run all of them before it, the last two with the program that `cargo install --path . --locked` made.
+these checks by itself: run all of them before it. The two that take `<lams>` want the program that `cargo install --path . --locked` made.
 
 [docs/decisions.md](docs/decisions.md) has the reasons behind the design, [docs/benchmarks.md](docs/benchmarks.md) the
 figures, also beside Leteo and MemHouse.
